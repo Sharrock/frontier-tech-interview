@@ -19,7 +19,7 @@
 #   CONTAINER_APP_NAME   or PROBE_URL (one of the two)
 # Optional:
 #   RESOURCE_GROUP       needed for the az lookups
-#   PROBE_URL            e.g. https://app-tour-of-heroes-dev.eastus.azurecontainerapps.io
+#   PROBE_URL            e.g. https://app-tour-of-heroes-dev.australiaeast.azurecontainerapps.io
 #   EXPECTED_VERSION     the image tag that was deployed, e.g. 1.0.42
 #   HEALTH_PATH          default /healthz
 #   APP_PATH             default /

@@ -177,7 +177,7 @@ az account show -o table                # confirms name + id
 resource group for step 6):
 
 ```bash
-az group create --name rg-frontier-tour-of-heroes --location eastus
+az group create --name rg-frontier-tour-of-heroes --location australiaeast
 az provider register --namespace Microsoft.App       # Container Apps
 ```
 
@@ -394,7 +394,7 @@ this readme and `infra/`), then:
 ```bash
 export SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
 export RESOURCE_GROUP="rg-frontier-tour-of-heroes"       # created in step 2
-export LOCATION="eastus"                                 # must match the group's region
+export LOCATION="australiaeast"                          # must match the group's region
 
 az deployment group create \
   --name "tour-of-heroes-infra-$(date +%Y%m%d%H%M)" \
@@ -420,7 +420,7 @@ the deployment `main`):
 ```bash
 # all optional — shown with their defaults
 RESOURCE_GROUP="rg-frontier-tour-of-heroes" \
-LOCATION="eastus" \
+LOCATION="australiaeast" \
 USE_PARAMS_FILE=1 \
 bash scripts/deploy-infra.sh
 ```

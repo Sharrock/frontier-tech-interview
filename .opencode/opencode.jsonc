@@ -26,8 +26,8 @@
           },
           "limit": {
             // Qwen3.8-Flash-Next supports up to 262,144; match your Basalt --max-context setting
-            "context": 65536,
-            "output": 32768
+            "context": 131072,
+            "output": 65536
           }
         }
       }

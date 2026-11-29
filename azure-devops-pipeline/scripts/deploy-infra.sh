@@ -18,10 +18,10 @@ set -euo pipefail
 
 # ---------------------------------------------------------------------------
 # What to create. Override any of these by exporting them first, e.g.
-#   LOCATION=westeurope RESOURCE_GROUP=rg-mine bash scripts/deploy-infra.sh
+#   LOCATION=australiasoutheast RESOURCE_GROUP=rg-mine bash scripts/deploy-infra.sh
 # ---------------------------------------------------------------------------
 RESOURCE_GROUP="${RESOURCE_GROUP:-rg-frontier-tour-of-heroes}"
-LOCATION="${LOCATION:-westeurope}"
+LOCATION="${LOCATION:-australiaeast}"
 # Set USE_PARAMS_FILE=0 to deploy with main.bicep's built-in defaults instead
 # of infra/params.dev.json. Either way the values are the same today.
 USE_PARAMS_FILE="${USE_PARAMS_FILE:-1}"
