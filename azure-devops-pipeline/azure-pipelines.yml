@@ -62,7 +62,6 @@ stages:
   # STAGE 1 - install, lint, build, unit test, publish artifacts
   # -------------------------------------------------------------------------
   - stage: Build_Test
-    id: Build_Test
     displayName: 'Restore, lint, build and unit test'
     jobs:
       - template: ci/templates/job-node-build.yml
@@ -87,14 +86,15 @@ stages:
   # the script also publishes the pushed digest so the deploy stage can log it.
   # -------------------------------------------------------------------------
   - stage: Container_Image
-    id: Container_Image
     displayName: 'Build and publish container image'
     dependsOn: Build_Test
     variables:
-      # Map step output variables from the previous stage into this stage.
-      # ($[...] is the runtime "expression" syntax for output variables.)
-      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
-      gitCommit: $[ dependencies.Build_Test.outputs['build.prep_version.gitCommit'] ]
+      # Map step output variables from the build stage into this stage.
+      # Cross-stage references use stageDependencies.<stage>.<job>.outputs
+      # ['<step>.<var>'] - the plain `dependencies.<stage>.outputs[...]` form
+      # is for conditions and comes back empty here.
+      imageTag: $[ stageDependencies.Build_Test.build.outputs['prep_version.imageTag'] ]
+      gitCommit: $[ stageDependencies.Build_Test.build.outputs['prep_version.gitCommit'] ]
     jobs:
       - template: ci/templates/job-container-image.yml
         parameters:
@@ -113,11 +113,12 @@ stages:
   # STAGE 3 - deploy to DEV
   # -------------------------------------------------------------------------
   - stage: Deploy_Dev
-    id: Deploy_Dev
     displayName: 'Deploy to dev'
-    dependsOn: Container_Image
+    dependsOn:
+      - Container_Image
+      - Build_Test   # explicit: this stage reads Build_Test's outputs
     variables:
-      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+      imageTag: $[ stageDependencies.Build_Test.build.outputs['prep_version.imageTag'] ]
     jobs:
       - template: ci/templates/job-deploy.yml
         parameters:
@@ -132,11 +133,12 @@ stages:
   # STAGE 4 - verify DEV really serves the version we just deployed
   # -------------------------------------------------------------------------
   - stage: Verify_Dev
-    id: Verify_Dev
     displayName: 'Verify dev deployment'
-    dependsOn: Deploy_Dev
+    dependsOn:
+      - Deploy_Dev
+      - Build_Test   # explicit: this stage reads Build_Test's outputs
     variables:
-      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+      imageTag: $[ stageDependencies.Build_Test.build.outputs['prep_version.imageTag'] ]
     jobs:
       - template: ci/templates/job-verify.yml
         parameters:
@@ -146,17 +148,19 @@ stages:
           azureServiceConnection: $(azureServiceConnection)
           containerAppName: '$(containerAppDevName)'
           expectedVersion: '$(imageTag)'
-          marker: 'app-root'
+          # marker comes from job-verify.yml's default, which accepts this
+          # fork's <my-root> root component.
 
   # -------------------------------------------------------------------------
   # STAGES 5 / 6 - PROD, promoted from the SAME image tag that passed dev
   # -------------------------------------------------------------------------
   - stage: Deploy_Prod
-    id: Deploy_Prod
     displayName: 'Deploy to prod'
-    dependsOn: Verify_Dev
+    dependsOn:
+      - Verify_Dev
+      - Build_Test   # explicit: this stage reads Build_Test's outputs
     variables:
-      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+      imageTag: $[ stageDependencies.Build_Test.build.outputs['prep_version.imageTag'] ]
     jobs:
       - template: ci/templates/job-deploy.yml
         parameters:
@@ -169,11 +173,12 @@ stages:
           waitSeconds: '300'
 
   - stage: Verify_Prod
-    id: Verify_Prod
     displayName: 'Verify prod deployment'
-    dependsOn: Deploy_Prod
+    dependsOn:
+      - Deploy_Prod
+      - Build_Test   # explicit: this stage reads Build_Test's outputs
     variables:
-      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+      imageTag: $[ stageDependencies.Build_Test.build.outputs['prep_version.imageTag'] ]
     jobs:
       - template: ci/templates/job-verify.yml
         parameters:
@@ -183,4 +188,3 @@ stages:
           azureServiceConnection: $(azureServiceConnection)
           containerAppName: '$(containerAppProdName)'
           expectedVersion: '$(imageTag)'
-          marker: 'app-root'

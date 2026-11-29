@@ -47,6 +47,12 @@ variables:
   resourceGroupName: 'rg-frontier-tour-of-heroes'
   containerAppDevName: 'app-tour-of-heroes-dev'
   containerAppProdName: 'app-tour-of-heroes-prod'
+  # Port the app image listens on (docker/nginx.conf binds 8080). This is
+  # documentation only - the port itself is baked into the image and into the
+  # Container App's immutable ingress targetPort (seedTargetPort in
+  # infra/main.bicep, same value). If the app ever changes port, update the
+  # nginx config, the Bicep seed/port and recreate the apps.
+  containerTargetPort: '8080'
 
   # --- Pipeline behaviour ----------------------------------------------------
   # Keep the pipeline green on the 2018-era TSLint rules of the sample app

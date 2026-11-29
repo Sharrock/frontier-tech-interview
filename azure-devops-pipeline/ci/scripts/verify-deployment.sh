@@ -24,7 +24,8 @@
 #   HEALTH_PATH          default /healthz
 #   APP_PATH             default /
 #   BUILD_INFO_PATH      default /build-info.txt
-#   MARKER               regex the page must contain, default 'app-root'
+#   MARKER               regex the page must contain, default 'my-root|app-root'
+#                        (this fork's root component is <my-root>)
 #   MAX_WAIT_SECONDS     total time to keep probing, default 180
 #   RETRY_DELAY          seconds between probes, default 10
 #   RequireBuildInfo     'true' to fail when /build-info.txt is missing/mismatched
@@ -43,7 +44,7 @@ EXPECTED_VERSION="${EXPECTED_VERSION:-}"
 HEALTH_PATH="${HEALTH_PATH:-/healthz}"
 APP_PATH="${APP_PATH:-/}"
 BUILD_INFO_PATH="${BUILD_INFO_PATH:-/build-info.txt}"
-MARKER="${MARKER:-app-root}"
+MARKER="${MARKER:-my-root|app-root}"
 MAX_WAIT_SECONDS="${MAX_WAIT_SECONDS:-180}"
 RETRY_DELAY="${RETRY_DELAY:-10}"
 REQUIRE_BUILD_INFO="$(printf '%s' "${RequireBuildInfo:-true}" | tr '[:upper:]' '[:lower:]')"
@@ -137,7 +138,7 @@ if [ "$app_status" != "200" ]; then
 fi
 if grep -qiE "$MARKER" /tmp/index.html; then
     echo "==> Found expected marker '/$MARKER/' in the served HTML."
-    grep -oiE '<title>[^<]*</title>|<app-root[^>]*>' /tmp/index.html | head -n 3 || true
+    grep -oiE '<title>[^<]*</title>|<(my-root|app-root)[^>]*>' /tmp/index.html | head -n 3 || true
 else
     echo "---- first 20 lines of served HTML ----"
     head -n 20 /tmp/index.html || true

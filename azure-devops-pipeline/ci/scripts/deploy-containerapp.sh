@@ -20,6 +20,12 @@
 #                         (default 300)
 #   FAIL_ON_NO_REVISION   'true'/1 to fail if no revision reports ready
 #                         (default true)
+#
+# NB: no port handling here ON PURPOSE. A Container App's ingress targetPort
+# is fixed when the app is created (az containerapp update has no port flag),
+# so infra/main.bicep seeds the app with an image that listens on the same
+# 8080 as the real app. If your app ever changes port, the app resource has
+# to be deleted and recreated from the template.
 # ---------------------------------------------------------------------------
 set -eu
 
@@ -74,9 +80,21 @@ if [ "$CURRENT_IMAGE" = "$IMAGE_URI" ]; then
     echo "    (Container Apps reconciles by image reference, so re-deploying the same tag does not force a restart.)"
 fi
 
+# Snapshot the revision names BEFORE the update. In this API version a revision
+# does not report which image it runs, so "which revision did I just create?" is
+# answered by "whichever name is new". That matters: the previous (seed) revision
+# keeps reporting Healthy+Running for a while, so a check that accepts *any*
+# healthy revision declares a broken deploy successful.
+BEFORE_REVISIONS="$(az containerapp revision list \
+    --name "$CONTAINER_APP_NAME" \
+    --resource-group "$RESOURCE_GROUP" \
+    --query '[].name' -o tsv 2>/dev/null | tr -d '\r' || true)"
+
 echo "==> az containerapp update"
 # --only-show-errors keeps the JSON noise out of the logs; failures still pass
-# their exit code through to the task.
+# their exit code through to the task. Only the image changes - the ingress
+# targetPort is immutable and the Bicep seed already pinned it to 8080, the
+# port this image listens on.
 az containerapp update \
     --name "$CONTAINER_APP_NAME" \
     --resource-group "$RESOURCE_GROUP" \
@@ -85,12 +103,66 @@ az containerapp update \
     || fail "az containerapp update failed. Common causes: the container app does not exist yet (run infra/main.bicep, see readme.md step 6), the managed environment is still provisioning, or the identity lacks AcrPull on the registry."
 
 # ---------------------------------------------------------------------------
-# Wait for Azure to finish reconciling, then look for a ready revision.
+# Wait for the platform to bring the new revision up.
+#
+# Which fields are polled, and why they are the ones to trust:
+#   properties.provisioningState  the ARM resource state. It reads 'Succeeded'
+#                                 as soon as Azure has ACCEPTED the update, so
+#                                 it says nothing about the container starting.
+#   properties.healthState        Healthy | Unhealthy | None
+#   properties.runningState       Running | ActivationFailed | Failed | ...
+#   Do NOT poll properties.ready: it existed in older revision payloads and is
+#   absent from the current one, so a '[properties.ready]' query comes back
+#   blank and a loop waiting for 'True' times out even on a healthy app.
 # ---------------------------------------------------------------------------
+revision_state() {
+    az containerapp revision list \
+        --name "$CONTAINER_APP_NAME" \
+        --resource-group "$RESOURCE_GROUP" \
+        --query '[].[name, properties.healthState, properties.runningState]' -o tsv 2>/dev/null \
+        | tr -d '\r' || true
+}
+
+# Once the platform has given up on a revision it does not recover on its own,
+# so there is nothing to gain from spending the remaining timeout on it. A
+# revision can pass through Unhealthy while starting, so this list is limited
+# to states that are terminal, and a state must repeat across two polls before
+# the script acts on it.
+is_fatal_running_state() {
+    case "$1" in
+        ActivationFailed|Failed|Timeout|ImagePullBackOff|ErrImagePull|CrashLoopBackOff) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# The replica list is where the container's own failure reason lives
+# (CrashLoopBackOff, ImagePullBackOff, ...), which the revision level hides.
+dump_replica_diagnostics() {
+    revision="${1:-}"
+    if [ -z "$revision" ] || [ "$revision" = "None" ]; then
+        # JMESPath has no negative index, so take the last line in bash.
+        revision="$(az containerapp revision list \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$RESOURCE_GROUP" \
+            --query '[].name' -o tsv 2>/dev/null | tr -d '\r' | tail -n 1 || true)"
+    fi
+    [ -n "$revision" ] && [ "$revision" != "None" ] || return 0
+    echo "==> replica diagnostics for $revision"
+    az containerapp replica list \
+        --name "$CONTAINER_APP_NAME" \
+        --resource-group "$RESOURCE_GROUP" \
+        --revision "$revision" \
+        --query '[].properties.containers[].{container:name, ready:ready, restarts:restartCount, state:runningStateDetails}' \
+        -o table 2>/dev/null | sed 's/^/    /' || true
+    return 0
+}
+
 DEADLINE=$(( $(date +%s) + WAIT_SECONDS ))
 attempt=0
 provisioning="Unknown"
-until [ "$(date +%s)" -ge "$DEADLINE" ]; do
+failed_streak=0
+
+while [ "$(date +%s)" -lt "$DEADLINE" ]; do
     attempt=$(( attempt + 1 ))
     sleep 10
 
@@ -98,39 +170,69 @@ until [ "$(date +%s)" -ge "$DEADLINE" ]; do
         --name "$CONTAINER_APP_NAME" \
         --resource-group "$RESOURCE_GROUP" \
         --query 'properties.provisioningState' -o tsv 2>/dev/null || echo Unknown)"
-    echo "    poll $attempt: provisioningState=$provisioning"
 
     case "$provisioning" in
         Failed|Canceled|Deleted)
             az containerapp show --name "$CONTAINER_APP_NAME" --resource-group "$RESOURCE_GROUP" -o json >&2 || true
             fail "container app provisioning ended in state '$provisioning'"
             ;;
-        Succeeded)
-            # Provisioning succeeded does not guarantee a healthy revision yet,
-            # so require at least one active+ready revision before declaring done.
-            ready="$(az containerapp revision list \
-                --name "$CONTAINER_APP_NAME" \
-                --resource-group "$RESOURCE_GROUP" \
-                --query '[?properties.active].[properties.ready]' -o tsv 2>/dev/null | tr -d '\r' | grep -c 'True' || true)"
-            echo "    poll $attempt: active revisions reporting ready = ${ready:-0}"
-            if [ "${ready:-0}" -ge 1 ]; then
-                echo "==> A revision is active and ready."
-                az containerapp revision list \
-                    --name "$CONTAINER_APP_NAME" \
-                    --resource-group "$RESOURCE_GROUP" \
-                    --query '[].[name, properties.active, properties.ready]' -o table || true
-                exit 0
-            fi
-            ;;
     esac
+
+    states="$(revision_state)"
+
+    # The revision this run created = the first name that was not there before
+    # the update.
+    new_revision="$(printf '%s\n' "$states" \
+        | cut -f1 \
+        | while read -r name; do
+              [ -n "$name" ] || continue
+              printf '%s\n' "$BEFORE_REVISIONS" | grep -qxF "$name" || printf '%s\n' "$name"
+          done \
+        | tail -n 1 || true)"
+
+    new_health=""
+    new_running=""
+    healthy=0
+    if [ -n "$new_revision" ]; then
+        new_line="$(printf '%s\n' "$states" | awk -F'\t' -v n="$new_revision" '$1 == n' | head -n 1 || true)"
+        new_health="$(printf '%s' "$new_line" | cut -f2)"
+        new_running="$(printf '%s' "$new_line" | cut -f3)"
+    else
+        # No new revision. Either the platform has not created it yet, or this
+        # deploy was a no-op because the app already ran this image - in which
+        # case an existing healthy revision is the right answer.
+        healthy="$(printf '%s\n' "$states" | awk -F'\t' '$2 == "Healthy" && $3 == "Running"' | grep -c . || true)"
+    fi
+
+    echo "    poll $attempt: provisioningState=$provisioning newRevision=${new_revision:-none} state=${new_health:-?}/${new_running:-?} healthyRevisions=$healthy"
+
+    if [ -n "$new_revision" ]; then
+        if [ "$new_health" = "Healthy" ] && [ "$new_running" = "Running" ]; then
+            echo "==> Revision $new_revision is running and healthy."
+            printf '%s\n' "$states" | sed 's/^/    /'
+            exit 0
+        fi
+        if is_fatal_running_state "$new_running"; then
+            failed_streak=$(( failed_streak + 1 ))
+        else
+            failed_streak=0
+        fi
+        if [ "$failed_streak" -ge 2 ]; then
+            echo "==> Revision $new_revision is $new_running - the platform has given up on it."
+            dump_replica_diagnostics "$new_revision"
+            fail "revision $new_revision ended in runningState=$new_running: the container itself never started (see the replica state above). Usual causes: the process exits immediately - for nginx that is a config error, reproduce it locally with 'docker run --rm -v \"\$PWD/docker/nginx.conf:/etc/nginx/conf.d/default.conf:ro\" <base-image> nginx -t'; the image listens on a port other than the app's immutable ingress targetPort (infra/main.bicep seedTargetPort vs docker/nginx.conf 'listen'); or the image cannot be pulled (AcrPull for the app's identity)."
+        fi
+    elif [ "${healthy:-0}" -ge 1 ] && [ "$CURRENT_IMAGE" = "$IMAGE_URI" ]; then
+        echo "==> No new revision: the app already ran this image, and a revision is Healthy+Running."
+        printf '%s\n' "$states" | sed 's/^/    /'
+        exit 0
+    fi
 done
 
-az containerapp revision list \
-    --name "$CONTAINER_APP_NAME" \
-    --resource-group "$RESOURCE_GROUP" \
-    --query '[].[name, properties.active, properties.ready]' -o table || true
+printf '%s\n' "$(revision_state)" | sed 's/^/    /'
 
 if [ "$FAIL_ON_NO_REVISION" = "true" ] || [ "$FAIL_ON_NO_REVISION" = "1" ]; then
-    fail "no active revision reported ready within ${WAIT_SECONDS}s (last provisioningState=$provisioning). The HTTP check in the verify stage may still have useful detail."
+    dump_replica_diagnostics "${new_revision:-}"
+    fail "no revision reported Healthy+Running within ${WAIT_SECONDS}s (last provisioningState=$provisioning, newRevision=${new_revision:-none}). The HTTP check in the verify stage may still have useful detail."
 fi
-warn "no active revision reported ready within ${WAIT_SECONDS}s (last provisioningState=$provisioning); continuing because FAIL_ON_NO_REVISION=$FAIL_ON_NO_REVISION"
+warn "no revision reported Healthy+Running within ${WAIT_SECONDS}s (last provisioningState=$provisioning); continuing because FAIL_ON_NO_REVISION=$FAIL_ON_NO_REVISION"

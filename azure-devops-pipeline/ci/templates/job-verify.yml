@@ -7,6 +7,10 @@
 # ci/scripts/verify-deployment.sh does three checks - the Azure-side state of
 # the container app, an HTTP 200 from /healthz, and that the served page is the
 # app AND reports the version that was just deployed.
+#
+# A `deployment:` job, not a plain `job:`: the `environment:` property is only
+# schema-valid on deployment jobs (see job-deploy.yml for the full reason).
+# strategy.runOnce keeps it behaving like a normal sequential job.
 # ---------------------------------------------------------------------------
 
 parameters:
@@ -18,7 +22,7 @@ parameters:
     default: 'Verify deployment'
   - name: environmentName
     type: string
-    default: ''
+    # REQUIRED: deployment jobs must name an environment ('dev' or 'prod').
   - name: azureServiceConnection
     type: string
     default: ''
@@ -33,45 +37,44 @@ parameters:
     # fails on a mismatch, so a stale deployment cannot pass as "running".
   - name: marker
     type: string
-    default: 'app-root'
-    # Regex the served HTML must contain. Angular's index.html has <app-root>.
+    default: 'my-root|app-root'
+    # Regex the served HTML must contain, to prove the SPA is answering rather
+    # than nginx's default page. This fork's root component is <my-root>
+    # (src/app/app.component.ts), not the Angular CLI's usual <app-root>, so the
+    # default accepts either; narrow it if your app uses a different selector.
   - name: maxWaitSeconds
     type: string
     default: '180'
   - name: retryDelaySeconds
     type: string
     default: '10'
-  - name: dependsOn
-    type: object
-    default: []
 
 jobs:
-  - job: ${{ parameters.jobName }}
+  - deployment: ${{ parameters.jobName }}
     displayName: '${{ parameters.displayName }}'
-    dependsOn: ${{ parameters.dependsOn }}
     pool:
       vmImage: $(vmImage)
+    environment: '${{ parameters.environmentName }}'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            - checkout: self
+              clean: true
 
-    ${{ if ne(parameters.environmentName, '') }}:
-      environment: '${{ parameters.environmentName }}'
-
-    steps:
-      - checkout: self
-        clean: true
-
-      - task: AzureCLI@2
-        displayName: 'Verify app responds over HTTPS'
-        name: verify
-        inputs:
-          azureSubscription: ${{ parameters.azureServiceConnection }}
-          scriptType: bash
-          failOnStandardError: false
-          scriptPath: ci/scripts/verify-deployment.sh
-        env:
-          RESOURCE_GROUP: $(resourceGroupName)
-          CONTAINER_APP_NAME: ${{ parameters.containerAppName }}
-          EXPECTED_VERSION: ${{ parameters.expectedVersion }}
-          MARKER: ${{ parameters.marker }}
-          MAX_WAIT_SECONDS: '${{ parameters.maxWaitSeconds }}'
-          RETRY_DELAY: '${{ parameters.retryDelaySeconds }}'
-          RequireBuildInfo: 'true'
+            - task: AzureCLI@2
+              displayName: 'Verify app responds over HTTPS'
+              name: verify
+              inputs:
+                azureSubscription: ${{ parameters.azureServiceConnection }}
+                scriptType: bash
+                failOnStandardError: false
+                scriptPath: ci/scripts/verify-deployment.sh
+              env:
+                RESOURCE_GROUP: $(resourceGroupName)
+                CONTAINER_APP_NAME: ${{ parameters.containerAppName }}
+                EXPECTED_VERSION: ${{ parameters.expectedVersion }}
+                MARKER: ${{ parameters.marker }}
+                MAX_WAIT_SECONDS: '${{ parameters.maxWaitSeconds }}'
+                RETRY_DELAY: '${{ parameters.retryDelaySeconds }}'
+                RequireBuildInfo: 'true'

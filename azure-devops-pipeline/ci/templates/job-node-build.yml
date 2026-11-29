@@ -1,5 +1,6 @@
 # ---------------------------------------------------------------------------
-# Reusable job: restore dependencies, lint, unit test, publish artifacts.
+# Reusable job: restore dependencies, lint, unit test, build the app, publish
+# artifacts.
 #
 # Used by:
 #   - azure-pipelines.yml      (CI on every push to main)
@@ -39,6 +40,9 @@ parameters:
     type: boolean
     default: true
   - name: runUnitTests
+    type: boolean
+    default: true
+  - name: runBuild
     type: boolean
     default: true
   - name: publishAppArtifact
@@ -160,6 +164,21 @@ jobs:
               # ci/karma/karma.ci.conf.js.
               npm test -- --watch=false --code-coverage --browsers=ChromeHeadlessNoSandbox
             displayName: 'Run unit tests in headless Chrome (with code coverage)'
+
+      # --- Application build ---------------------------------------------------
+      # Without this step there is no ./dist and "Stage build output" fails with
+      # "No built application found under ./dist" - the tests alone produce no
+      # bundles. (The container image also compiles the app inside Docker, but
+      # the drop artifact and the PR pipeline's compile check need this one.)
+      - ${{ if parameters.runBuild }}:
+          - script: |
+              set -eu
+              # Angular 6: `ng build --prod`. Output lands in ./dist (Angular 7+
+              # would use ./dist/<project>/ - "Stage build output" handles both).
+              npm run build -- --prod
+              echo "Build output:"
+              du -sh dist 2>/dev/null || true
+            displayName: 'Build the application (ng build --prod)'
 
       # --- Publish results ---------------------------------------------------
       - ${{ if parameters.publishTestResults }}:

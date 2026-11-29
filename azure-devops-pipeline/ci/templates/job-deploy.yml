@@ -4,9 +4,15 @@
 # Mandatory requirement coverage:
 #   * deploy to a target environment
 #
-# The `environment:` block is what binds the deployment to an Azure DevOps
-# environment (dev / prod). Approvals, environment secrets and variable groups
-# are configured in the portal - see readme.md step 10.
+# This is a `deployment:` job, not a plain `job:` - the `environment:`
+# property (which binds the job to an Azure DevOps environment so approvals
+# gate it) is only valid on deployment jobs; on a plain job the pipeline
+# validator rejects it with "Unexpected value 'environment'". The
+# strategy.runOnce shape keeps the semantics identical to a normal
+# sequential job: one deployment, no traffic splitting.
+#
+# Approvals, environment secrets and variable groups are configured in the
+# portal - see readme.md step 10.
 #
 # Parameters are template-time only (names, service connection id, booleans).
 # Runtime values (image tag, image uri) are passed through the task's `env:`
@@ -22,8 +28,8 @@ parameters:
     default: 'Deploy to Azure Container Apps'
   - name: environmentName
     type: string
-    default: ''
-    # '' means "no environment"; set to 'dev' or 'prod' to gate the job.
+    # REQUIRED: deployment jobs must name an environment ('dev' or 'prod').
+    # Azure DevOps auto-creates the environment on first run if it is missing.
   - name: azureServiceConnection
     type: string
     default: '$(azureServiceConnection)'
@@ -39,36 +45,32 @@ parameters:
   - name: waitSeconds
     type: string
     default: '300'
-  - name: dependsOn
-    type: object
-    default: []
 
 jobs:
-  - job: ${{ parameters.jobName }}
+  - deployment: ${{ parameters.jobName }}
     displayName: '${{ parameters.displayName }}'
-    dependsOn: ${{ parameters.dependsOn }}
     pool:
       vmImage: $(vmImage)
+    environment: '${{ parameters.environmentName }}'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+            # scriptPath resolves against the sources, so they must be checked
+            # out even though this job never compiles anything.
+            - checkout: self
+              clean: true
 
-    ${{ if ne(parameters.environmentName, '') }}:
-      environment: '${{ parameters.environmentName }}'
-
-    steps:
-      # scriptPath resolves against the sources, so they must be checked out
-      # even though this job never compiles anything.
-      - checkout: self
-        clean: true
-
-      - task: AzureCLI@2
-        displayName: 'az containerapp update -> ${{ parameters.containerAppName }}'
-        name: deploy
-        inputs:
-          azureSubscription: ${{ parameters.azureServiceConnection }}
-          scriptType: bash
-          failOnStandardError: false
-          scriptPath: ci/scripts/deploy-containerapp.sh
-        env:
-          RESOURCE_GROUP: $(resourceGroupName)
-          CONTAINER_APP_NAME: ${{ parameters.containerAppName }}
-          IMAGE_URI: ${{ parameters.imageUri }}
-          WAIT_SECONDS: '${{ parameters.waitSeconds }}'
+            - task: AzureCLI@2
+              displayName: 'az containerapp update -> ${{ parameters.containerAppName }}'
+              name: deploy
+              inputs:
+                azureSubscription: ${{ parameters.azureServiceConnection }}
+                scriptType: bash
+                failOnStandardError: false
+                scriptPath: ci/scripts/deploy-containerapp.sh
+              env:
+                RESOURCE_GROUP: $(resourceGroupName)
+                CONTAINER_APP_NAME: ${{ parameters.containerAppName }}
+                IMAGE_URI: ${{ parameters.imageUri }}
+                WAIT_SECONDS: '${{ parameters.waitSeconds }}'

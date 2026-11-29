@@ -65,23 +65,25 @@ jobs:
       # 1. Compute the full image reference.
       #
       # $(imageTag) is supplied by the build stage as a *stage runtime*
-      # variable, e.g. imageTag: $[ dependencies.build.outputs['prep_version.imageTag'] ]
+      # variable, e.g.
+      #   imageTag: $[ stageDependencies.Build_Test.build.outputs['prep_version.imageTag'] ]
       # ---------------------------------------------------------------------
       - bash: |
           set -eu
           TAG='$(imageTag)'
           echo "Repository : $(imageRepository)"
           echo "Image tag  : $TAG"
-          # Azure Pipelines leaves an undefined macro in place as literal text,
-          # so an unchanged '$(imageTag)' means the stage was not given the value.
-          case "$TAG" in
-            ''|'$(imageTag)'|'$'*)
-              echo "##[error]'imageTag' was not supplied to this stage. It must be passed from the build stage's output variable (see azure-pipelines.yml -> stageContainerImage)."
-              exit 1
-              ;;
-          esac
+          # NB: never compare against the literal macro text ('$'...'$(imageTag)')
+          # anywhere in this script - Azure Pipelines expands macros before the
+          # shell runs, so a *correctly supplied* tag would match its own
+          # "not supplied" pattern. Empty and unsubstituted ('$(...)' left
+          # verbatim, or empty string) both get caught below.
+          if [ -z "$TAG" ]; then
+            echo "##[error]'imageTag' was not supplied to this stage. It must be passed from the build stage's output variable (see azure-pipelines.yml -> Container_Image stage variables)."
+            exit 1
+          fi
           if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]*$'; then
-            echo "##[error]'imageTag' ($TAG) is not a valid Docker tag."
+            echo "##[error]'imageTag' ($TAG) is not a valid Docker tag - if it still contains '\$' the stage-variable wiring did not substitute."
             exit 1
           fi
         displayName: 'Validate image tag'
@@ -91,10 +93,10 @@ jobs:
       # ---------------------------------------------------------------------
       - task: AzureCLI@2
         displayName: 'Build and push image to ACR'
-        condition: ${{ parameters.pushImage }}
+        condition: and(succeeded(), ${{ parameters.pushImage }})
         # `name:` is what makes the output variables the script emits
         # (imageUri, imageDigest) addressable from the pipeline file, e.g.
-        #   $[ dependencies.Container_Image.outputs['image.imageUri'] ]
+        #   $[ stageDependencies.Container_Image.container_image.outputs['image.imageUri'] ]
         name: image
         inputs:
           azureSubscription: ${{ parameters.azureServiceConnection }}
@@ -123,7 +125,7 @@ jobs:
             .
           docker images
         displayName: 'Build image (no push, pull request validation)'
-        condition: ${{ not(parameters.pushImage) }}
+        condition: and(succeeded(), ${{ not(parameters.pushImage) }})
         env:
           DOCKERFILE: ${{ parameters.dockerfilePath }}
           IMAGE_TAG: $(imageTag)
