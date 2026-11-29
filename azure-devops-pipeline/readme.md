@@ -179,13 +179,14 @@ resource group for step 6):
 ```bash
 az group create --name rg-frontier-tour-of-heroes --location australiaeast
 az provider register --namespace Microsoft.App       # Container Apps
+az provider show -n Microsoft.App --query registrationState -o tsv   # expect: Registered
 ```
 
 | Outcome | What it means |
 |---|---|
 | The group is created | you are good — you need **Owner**, or **Contributor** on the subscription plus permission to assign roles |
 | `AuthorizationFailed` / `does not have authorization to perform action Microsoft.Resources/subscriptions/resourceGroups/write` | wrong account or wrong subscription — `az logout` then `az login` with the right one |
-| `NeedToRegisterMicrosoft.AppRegistrationProvider` / Container Apps errors later | run the `az provider register` line, wait ~60 s |
+| `NeedToRegisterMicrosoft.AppRegistrationProvider` / Container Apps errors later | run the `az provider register` line, wait ~60 s, then re-run the `az provider show` check until it prints `Registered` |
 
 > If your organisation requires it, `az login` will prompt for MFA. If the
 > browser flow is blocked, use `az login --use-device-code`.
