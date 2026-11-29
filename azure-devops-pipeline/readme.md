@@ -214,12 +214,17 @@ PAT one.
    | Organization | `All accessible organizations` |
    | Scope | **Custom defined** → tick these |
 
-   | Area | Permission |
-   |---|---|
-   | Code | Read, write, & manage |
-   | Agent Pools (or Build) | Read, write, & manage |
-   | Project and Team | Read, write, & manage |
-   | Security | Read, write, & manage (needed to read the service connection's service principal) |
+   | Area | Permission | Needed for |
+   |---|---|---|
+   | Code | Read, write, & manage | `az repos create` + Git push (5.2) |
+   | Build | Read & execute | `az pipelines create` / `run` / `runs list` (steps 8–9) — this is the highest option the Build scope offers |
+   | Agent Pools | Read & manage | queueing the pipelines on the Microsoft-hosted agents |
+   | Project and Team | Read, write, & manage | `az devops project create` (5.1) and the `az repos policy …` calls in step 11 — includes the *Manage policies* right |
+   | Security | Manage (the only option) | reading the service connection's service principal (step 7) |
+
+   > Microsoft renames these scope groups from time to time — if a label looks
+   > slightly different from the table above, match it by the *Needed for*
+   > column rather than the name.
 
 3. Set an expiry (7 days is plenty) and click **Create**.
 4. **Copy the token immediately** — the page never shows it again. Keep it in a
@@ -263,6 +268,18 @@ Remove-Item Env:AZURE_DEVOPS_EXT_PAT                # login is cached, clear it
 and it stores the credential in the OS credential store, so clearing the
 variable afterwards does not log you out.
 
+> **If `az devops login` still prompts `Token:` with the variable set** (older
+> `azure-devops` extension builds don't read it at login time): skip the login
+> entirely. The `az repos`, `az pipelines` and `az devops` commands honour
+> `AZURE_DEVOPS_EXT_PAT` directly, so everything in the steps below works from
+> any shell where the variable is set — you just have to re-set it in every
+> new terminal.
+
+In PowerShell the least painful way to set it is `$env:AZURE_DEVOPS_EXT_PAT =
+Get-Clipboard` after clicking the **copy icon** on the token page — a standard
+token is 52 characters ending in `=`, so `$env:AZURE_DEVOPS_EXT_PAT.Length` is
+a quick integrity check without printing the secret.
+
 **3.3 Test it**
 
 ```bash
@@ -273,7 +290,7 @@ You should see a table of projects.
 
 | If you still see | Do |
 |---|---|
-| `TF400813 … Resource not available for anonymous access` / `VS402582` | the token wasn't picked up → re-set the env var in *this same* terminal and re-run `az devops login` |
+| `TF400813 … Resource not available for anonymous access` / `VS402582` | the token wasn't picked up → re-set the env var in *this same* terminal (see 3.2); `az devops login` is optional — the commands honour the variable directly |
 | `A generic error occurred ... Token` | the token expired or lacks the scope → make a new one |
 | `Azure Active Directory authentication is not supported` | use a PAT, or `az devops login --use-azure-ad` (works for AAD-registered orgs) |
 
