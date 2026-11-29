@@ -65,6 +65,13 @@ FROM nginxinc/nginx-unprivileged:stable-alpine AS runtime
 COPY docker/nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 
+# Validate the server config HERE, where a mistake costs seconds and fails the
+# image build, instead of minutes later as CrashLoopBackOff / "Deployment
+# Progress Deadline Exceeded" in Azure. nginx only parses conf.d at startup, so
+# without this line a bad regex (see docker/nginx.conf) builds a "successful"
+# image that can never start.
+RUN nginx -t
+
 EXPOSE 8080
 
 # Container Apps uses its own health probes; this check is for `docker run`

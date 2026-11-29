@@ -14,11 +14,17 @@
 //   (readme.md step 6, or scripts/deploy-infra.sh which wraps that command)
 //
 // IMPORTANT - THE SEED IMAGE
-//   The two Container Apps are created pointing at a tiny public "hello world"
-//   image. That is deliberate: it lets the environment become healthy before
-//   the pipeline has ever pushed an image. The FIRST pipeline run replaces the
-//   image with your real, versioned one (ci/scripts/deploy-containerapp.sh).
-//   Do not expect the Tour of Heroes app until a pipeline run has finished.
+//   The two Container Apps are created pointing at a tiny public seed image
+//   (nginxinc/nginx-unprivileged serving its default page). That is
+//   deliberate: it lets the environment become healthy before the pipeline
+//   has ever pushed an image. The seed is chosen to listen on the SAME port
+//   as your app - containerTargetPort (8080) in ci/variables/common.yml -
+//   because a Container App's ingress targetPort is fixed at creation time
+//   and no CLI/portal edit can move it afterwards. The first pipeline run
+//   therefore only swaps the IMAGE, never the port. Getting this port wrong
+//   is the #1 cause of "Failed to provision revision ... Operation
+//   expired". Do not expect the Tour of Heroes app until a pipeline run has
+//   finished.
 //
 // AFTER THIS RUN
 //   The outputs printed at the end (dev/prod FQDNs, registry login server) are
@@ -59,11 +65,18 @@ param containerAppProdName string = 'app-tour-of-heroes-prod'
 @description('Name of the user-assigned managed identity used to pull images from the registry.')
 param acrPullIdentityName string = 'id-frontier-tour-of-heroes-acrpull'
 
-@description('Image the apps are seeded with before the first pipeline run.')
-param seedImage string = 'mcr.microsoft.com/azuredocs/containerapps-helloworld:latest'
+@description('Image the apps are seeded with before the first pipeline run. nginx-unprivileged serves a default page on 8080 - the same port the real app listens on, which matters because a Container App ingress targetPort cannot be changed after creation.')
+param seedImage string = 'nginxinc/nginx-unprivileged:stable-alpine'
 
-@description('Port the container listens on. docker/nginx.conf listens on 8080 and runs unprivileged.')
-param targetPort int = 8080
+@description('Port the SEED image listens on. Keep it identical to containerTargetPort in ci/variables/common.yml (8080): the ingress targetPort is immutable once the app exists. A mismatch makes every health probe fail and the revision eventually dies with "Operation expired".')
+param seedTargetPort int = 8080
+
+// The port YOUR image listens on (8080, per docker/nginx.conf) is deliberately
+// the same value as seedTargetPort above. Azure Container Apps fixes the
+// ingress targetPort when the app is created - az containerapp update has no
+// port flag for a reason - so the seed image and the real image must share a
+// port. Keep seedTargetPort (here) and containerTargetPort
+// (ci/variables/common.yml) in step if you ever change the image's port.
 
 @description('Registry SKU. Basic is enough for a demonstration and is the cheapest.')
 @allowed(['Basic', 'Standard', 'Premium'])
@@ -84,8 +97,8 @@ param containerCpuRaw string = '0.5'
 @description('Memory allocation per container.')
 param containerMemory string = '1.0Gi'
 
-@description('Built-in AcrPull role definition id. Stable across clouds; only change it for a custom role.')
-param acrPullRoleId string = 'fae36941-b6af-4132-8b64-32a153e5aacd'
+@description('Built-in AcrPull role definition id. Stable across clouds; only change it for a custom role. Verify with: az role definition list --query "[?roleName==\'AcrPull\'].id" -o tsv (or see readme Troubleshooting).')
+param acrPullRoleId string = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
 
 // ---------------------------------------------------------------------------
 // Shared settings
@@ -132,9 +145,11 @@ resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' = {
     // identity (which is granted AcrPush); turning the admin user on would
     // create a second, weaker way in.
     adminUserEnabled: false
-    networkRuleSet: {
-      defaultAction: 'Allow'
-    }
+    // No networkRuleSet: network rules are a PREMIUM-only feature and the API
+    // rejects even a redundant `defaultAction: Allow` stub on Basic/Standard
+    // ("NetworkRuleNotSupported"). Omitting it means the same thing anyway -
+    // public endpoint with no restrictions is the default. To add real
+    // restrictions, set acrSku = 'Premium' and reintroduce the rule set.
   }
 }
 
@@ -205,7 +220,9 @@ resource appDev 'Microsoft.App/containerApps@2024-02-02-preview' = {
       activeRevisionsMode: 'Single'
       ingress: {
         external: true
-        targetPort: targetPort
+        // Seeded on the same port the real app uses (8080) - the targetPort
+        // is immutable after creation, so the pipeline only swaps the image.
+        targetPort: seedTargetPort
         transport: 'auto'
       }
       // How the platform authenticates to the private registry at run time.
@@ -251,7 +268,7 @@ resource appProd 'Microsoft.App/containerApps@2024-02-02-preview' = {
       activeRevisionsMode: 'Single'
       ingress: {
         external: true
-        targetPort: targetPort
+        targetPort: seedTargetPort
         transport: 'auto'
       }
       registries: [

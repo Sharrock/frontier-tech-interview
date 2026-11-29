@@ -86,40 +86,67 @@ fi
 # ---------------------------------------------------------------------------
 # 2. The deployment itself. --no-wait is intentionally NOT used: waiting keeps
 #    the printed outputs together so you can copy them into your notes.
+#    (If Container Apps provisioning outlives ARM's write timeout this can
+#    report failure for work Azure completes anyway - the error handler below
+#    says how to tell the difference.)
 # ---------------------------------------------------------------------------
 echo ""
 echo "==> Deploying infra/main.bicep (this takes several minutes)"
 if [ "$USE_PARAMS_FILE" = "1" ] && [ -f "$PARAMS_FILE" ]; then
-  az deployment group create \
-    --resource-group "$RESOURCE_GROUP" \
-    --template-file "$BICEP_FILE" \
-    --parameters "@$PARAMS_FILE" \
-    --output json
+  DEPLOY_CMD=(az deployment group create
+    --resource-group "$RESOURCE_GROUP"
+    --template-file "$BICEP_FILE"
+    --parameters "@$PARAMS_FILE"
+    --output json)
 else
-  az deployment group create \
-    --resource-group "$RESOURCE_GROUP" \
-    --template-file "$BICEP_FILE" \
-    --output json
+  DEPLOY_CMD=(az deployment group create
+    --resource-group "$RESOURCE_GROUP"
+    --template-file "$BICEP_FILE"
+    --output json)
+fi
+
+if ! "${DEPLOY_CMD[@]}"; then
+  echo "==> Deployment reported failure. BEFORE re-running, check what Azure" >&2
+  echo "    actually finished - ARM can time out on Container Apps while the" >&2
+  echo "    provider completes the work moments later:" >&2
+  echo "      az resource list -g $RESOURCE_GROUP -o table" >&2
+  echo "    Six resources 'Succeeded' but an app URL 404s? Delete that one app" >&2
+  echo "    (az containerapp delete -n <app> --yes) and re-run this script -" >&2
+  echo "    see readme.md Troubleshooting, 'Operation expired'." >&2
+  exit 1
 fi
 
 # ---------------------------------------------------------------------------
-# 3. Print just the outputs, as a table, so they are easy to write down.
+# 3. Print just the outputs so they are easy to write down. ARM's query plane
+#    is eventually consistent: immediately after a blocking create returns,
+#    the outputs can briefly read as null - so retry, and print JSON (a table
+#    formatter renders nested {type,value} objects as blank cells).
 # ---------------------------------------------------------------------------
 echo ""
 echo "==> Outputs (write these down - readme.md step 7 needs devUrl/prodUrl)"
-az deployment group show \
-  --resource-group "$RESOURCE_GROUP" \
-  --name main \
-  --query "properties.outputs" \
-  --output table
+outputs="null"
+for attempt in 1 2 3 4 5; do
+  outputs="$(az deployment group show \
+    --resource-group "$RESOURCE_GROUP" \
+    --name main \
+    --query "properties.outputs" \
+    --output json 2>/dev/null || echo null)"
+  [ "$outputs" != "null" ] && [ -n "$outputs" ] && break
+  echo "    (outputs not visible yet, retry $attempt/5 in 5s...)" >&2
+  sleep 5
+done
+echo "$outputs"
 
 cat <<'NEXT'
 
 Next steps
 ----------
-1. Grant the pipeline's service principal AcrPush on the registry
-   (readme.md step 5, "Grant the pipeline permission to push images").
-2. Create the Azure DevOps service connection with the same subscription
-   (readme.md step 5) and confirm ci/variables/common.yml names match the
-   outputs above.
+1. Confirm the Azure DevOps service connection (readme.md step 5.4) shares the
+   subscription these resources live in, and that ci/variables/common.yml names
+   match the outputs above.
+2. Grant the pipeline's identity AcrPush on the registry - only possible NOW
+   that the registry exists (readme.md step 5.4, "Also give the pipeline
+   permission to push images").
+3. Record devUrl/prodUrl (readme.md step 7), then push the app repo and create
+   the pipelines (readme.md steps 5.2-5.3 and 8).
 NEXT

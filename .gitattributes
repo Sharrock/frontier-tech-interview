@@ -1,0 +1,11 @@
+# Shell scripts must keep LF endings or Git Bash/WSL aborts with $'\r' errors
+# (core.autocrlf=true would otherwise rewrite them to CRLF on Windows clones).
+*.sh   text eol=lf
+*.conf text eol=lf
+
+# Dockerfiles as well: a CRLF checkout puts a trailing \r into RUN lines, and a
+# pattern with no slash matches the file at any depth (docker/Dockerfile).
+Dockerfile text eol=lf
+
+# Everything else: normalise to LF in the repo, native endings in the working tree.
+*      text=auto

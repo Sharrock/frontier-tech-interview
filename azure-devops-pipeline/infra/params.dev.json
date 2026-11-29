@@ -23,9 +23,6 @@
     "acrSku": {
       "value": "Basic"
     },
-    "targetPort": {
-      "value": 8080
-    },
     "minReplicas": {
       "value": 1
     },
