@@ -35,8 +35,10 @@ REPOSITORY="${AZURE_DEVOPS_REPO:-angular-tour-of-heroes}"
 # The branch to protect. Azure DevOps wants the fully qualified ref name.
 BRANCH_REF="${PROTECTED_BRANCH_REF:-refs/heads/main}"
 # The pull-request pipeline exactly as you named it in readme.md step 8.
-PR_PIPELINE_NAME="${PR_PIPELINE_NAME:-Tour of Heroes - PR Validation}"
-# Path filter "/" means "the whole repository".
+# (If you used a different name, override this or find the real name with:
+#  az pipelines list --org ... --project ... )
+PR_PIPELINE_NAME="${PR_PIPELINE_NAME:-PR Validation}"
+# Path filter "/" means "the whole repository" (supported on the build policy).
 PATH_FILTER="/"
 
 if [ -z "$ORG" ]; then
@@ -113,19 +115,22 @@ attempt() {
 
 # ---------------------------------------------------------------------------
 # 1. Build validation - the important one. Requires the PR pipeline id.
+#    (azure-devops CLI extension 1.0.12 calls this `policy build`; older docs
+#    show `policy build-validation`. Check `az repos policy --help`.)
 # ---------------------------------------------------------------------------
 if [ -n "${PR_DEF_ID:-}" ]; then
   attempt "Require the PR Validation pipeline to succeed before merge" \
-    az repos policy build-validation create \
-      --cib-definition-id "$PR_DEF_ID" \
+    az repos policy build create \
+      --build-definition-id "$PR_DEF_ID" \
+      --display-name "$PR_PIPELINE_NAME" \
+      --enabled true \
+      --blocking true \
+      --manual-queue-only false \
+      --queue-on-source-update-only false \
+      --valid-duration 0 \
       --branch "$BRANCH_REF" \
       --repository-id "$REPO_ID" \
       --path-filter "$PATH_FILTER" \
-      --blocking \
-      --definition-type build \
-      --queue-on-source-policy-mismatch-action queue \
-      --manual-queue-only false \
-      --display-name "PR Validation" \
       --org "$ORG_URL" \
       --project "$PROJECT"
 fi
@@ -133,48 +138,48 @@ fi
 # 2. At least one reviewer, and a fresh commit must be re-approved.
 attempt "Require 1 reviewer to approve" \
   az repos policy approver-count create \
-    --count 1 \
+    --minimum-approver-count 1 \
+    --enabled true \
+    --blocking true \
+    --allow-downvotes true \
+    --creator-vote-counts false \
+    --reset-on-source-push true \
     --branch "$BRANCH_REF" \
     --repository-id "$REPO_ID" \
-    --path-filter "$PATH_FILTER" \
-    --blocking \
-    --is-required-requester-a-valid-reviewer false \
-    --creator-do-not-count-toward-count \
-    --downvote-reset-approvals true \
     --org "$ORG_URL" \
     --project "$PROJECT"
 
 # 3. Every comment must be resolved.
 attempt "Require all comments to be resolved" \
   az repos policy comment-required create \
+    --enabled true \
+    --blocking true \
     --branch "$BRANCH_REF" \
     --repository-id "$REPO_ID" \
-    --path-filter "$PATH_FILTER" \
-    --blocking \
     --org "$ORG_URL" \
     --project "$PROJECT"
 
 # 4. Every pull request must link a work item.
 attempt "Require a linked work item" \
   az repos policy work-item-linking create \
+    --enabled true \
+    --blocking true \
     --branch "$BRANCH_REF" \
     --repository-id "$REPO_ID" \
-    --path-filter "$PATH_FILTER" \
-    --blocking \
     --org "$ORG_URL" \
     --project "$PROJECT"
 
 # 5. Squash-merge only, so `main` stays one commit per pull request.
 attempt "Force squash merges only" \
   az repos policy merge-strategy create \
+    --enabled true \
+    --blocking true \
+    --allow-squash true \
+    --allow-no-fast-forward false \
+    --allow-rebase false \
+    --allow-rebase-merge false \
     --branch "$BRANCH_REF" \
     --repository-id "$REPO_ID" \
-    --path-filter "$PATH_FILTER" \
-    --blocking \
-    --use-squash true \
-    --use-merge false \
-    --use-rebase false \
-    --use-rebase-unique false \
     --org "$ORG_URL" \
     --project "$PROJECT"
 
@@ -185,7 +190,8 @@ echo ""
 echo "========================================================================="
 echo " Policies now on $BRANCH_REF"
 echo "========================================================================="
-az repos policy list --branch "$BRANCH_REF" --org "$ORG_URL" --project "$PROJECT" --output table 2>/dev/null \
+az repos policy list --branch "$BRANCH_REF" --repository-id "$REPO_ID" --org "$ORG_URL" --project "$PROJECT" \
+  --query "[].{Policy:type.displayName, Blocking:isBlocking, Enabled:isEnabled}" --output table 2>/dev/null \
   || echo "(could not list policies - check them in the web UI)"
 
 cat <<'CHECKLIST'
