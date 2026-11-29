@@ -1,0 +1,77 @@
+# ---------------------------------------------------------------------------
+# Reusable job: verify the deployed application is actually running.
+#
+# Mandatory requirement coverage:
+#   * verify the application is running after deployment
+#
+# ci/scripts/verify-deployment.sh does three checks - the Azure-side state of
+# the container app, an HTTP 200 from /healthz, and that the served page is the
+# app AND reports the version that was just deployed.
+# ---------------------------------------------------------------------------
+
+parameters:
+  - name: jobName
+    type: string
+    default: verify
+  - name: displayName
+    type: string
+    default: 'Verify deployment'
+  - name: environmentName
+    type: string
+    default: ''
+  - name: azureServiceConnection
+    type: string
+    default: ''
+  - name: containerAppName
+    type: string
+    default: ''
+  - name: expectedVersion
+    type: string
+    default: '$(imageTag)'
+    # The image tag deployed by the paired deploy job. The live app reports its
+    # own version (/build-info.txt, written by the Dockerfile) and the script
+    # fails on a mismatch, so a stale deployment cannot pass as "running".
+  - name: marker
+    type: string
+    default: 'app-root'
+    # Regex the served HTML must contain. Angular's index.html has <app-root>.
+  - name: maxWaitSeconds
+    type: string
+    default: '180'
+  - name: retryDelaySeconds
+    type: string
+    default: '10'
+  - name: dependsOn
+    type: object
+    default: []
+
+jobs:
+  - job: ${{ parameters.jobName }}
+    displayName: '${{ parameters.displayName }}'
+    dependsOn: ${{ parameters.dependsOn }}
+    pool:
+      vmImage: $(vmImage)
+
+    ${{ if ne(parameters.environmentName, '') }}:
+      environment: '${{ parameters.environmentName }}'
+
+    steps:
+      - checkout: self
+        clean: true
+
+      - task: AzureCLI@2
+        displayName: 'Verify app responds over HTTPS'
+        name: verify
+        inputs:
+          azureSubscription: ${{ parameters.azureServiceConnection }}
+          scriptType: bash
+          failOnStandardError: false
+          scriptPath: ci/scripts/verify-deployment.sh
+        env:
+          RESOURCE_GROUP: $(resourceGroupName)
+          CONTAINER_APP_NAME: ${{ parameters.containerAppName }}
+          EXPECTED_VERSION: ${{ parameters.expectedVersion }}
+          MARKER: ${{ parameters.marker }}
+          MAX_WAIT_SECONDS: '${{ parameters.maxWaitSeconds }}'
+          RETRY_DELAY: '${{ parameters.retryDelaySeconds }}'
+          RequireBuildInfo: 'true'

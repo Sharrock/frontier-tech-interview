@@ -1,0 +1,74 @@
+# ---------------------------------------------------------------------------
+# Reusable job: deploy a versioned image to an Azure Container App.
+#
+# Mandatory requirement coverage:
+#   * deploy to a target environment
+#
+# The `environment:` block is what binds the deployment to an Azure DevOps
+# environment (dev / prod). Approvals, environment secrets and variable groups
+# are configured in the portal - see readme.md step 10.
+#
+# Parameters are template-time only (names, service connection id, booleans).
+# Runtime values (image tag, image uri) are passed through the task's `env:`
+# block as macros, which is the only safe place to expand them.
+# ---------------------------------------------------------------------------
+
+parameters:
+  - name: jobName
+    type: string
+    default: deploy
+  - name: displayName
+    type: string
+    default: 'Deploy to Azure Container Apps'
+  - name: environmentName
+    type: string
+    default: ''
+    # '' means "no environment"; set to 'dev' or 'prod' to gate the job.
+  - name: azureServiceConnection
+    type: string
+    default: '$(azureServiceConnection)'
+    # Defaults to the shared variable from ci/variables/common.yml.
+  - name: containerAppName
+    type: string
+    default: ''
+    # Macro text is fine: it is expanded when the task runs.
+    # e.g. '$(containerAppDevName)'
+  - name: imageUri
+    type: string
+    default: '$(imageUri)'
+  - name: waitSeconds
+    type: string
+    default: '300'
+  - name: dependsOn
+    type: object
+    default: []
+
+jobs:
+  - job: ${{ parameters.jobName }}
+    displayName: '${{ parameters.displayName }}'
+    dependsOn: ${{ parameters.dependsOn }}
+    pool:
+      vmImage: $(vmImage)
+
+    ${{ if ne(parameters.environmentName, '') }}:
+      environment: '${{ parameters.environmentName }}'
+
+    steps:
+      # scriptPath resolves against the sources, so they must be checked out
+      # even though this job never compiles anything.
+      - checkout: self
+        clean: true
+
+      - task: AzureCLI@2
+        displayName: 'az containerapp update -> ${{ parameters.containerAppName }}'
+        name: deploy
+        inputs:
+          azureSubscription: ${{ parameters.azureServiceConnection }}
+          scriptType: bash
+          failOnStandardError: false
+          scriptPath: ci/scripts/deploy-containerapp.sh
+        env:
+          RESOURCE_GROUP: $(resourceGroupName)
+          CONTAINER_APP_NAME: ${{ parameters.containerAppName }}
+          IMAGE_URI: ${{ parameters.imageUri }}
+          WAIT_SECONDS: '${{ parameters.waitSeconds }}'

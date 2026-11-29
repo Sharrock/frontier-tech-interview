@@ -1,0 +1,840 @@
+# Azure DevOps pipeline package — Tour of Heroes
+
+Everything you need to stand up the CI/CD pipeline described in
+`source_documents/DevOps-Test - 2026 v1.0.md`: two YAML pipelines, the reusable
+job templates they call, the Dockerfile the image is built from, the Bicep file
+that creates the Azure resources, and shell scripts for the awkward parts.
+
+This document is written for someone who has used Azure DevOps in a browser
+before but has never created a pipeline from YAML, and has never used the Azure
+CLI for DevOps work. **Work top to bottom; do not skip step 3.** Every command
+you need is written out in full.
+
+---
+
+## Contents
+
+| Want to | Go to |
+|---|---|
+| Know what gets built and which files do what | [Overview](#overview-what-you-are-building) |
+| Put your own names on things | [Placeholders and naming](#placeholders-and-naming) |
+| Set up the command line (install, sign in, PAT) | [Steps 1–4](#step-1--install-the-tools) |
+| Create the project and import the app | [Step 5](#step-5--create-the-project-import-the-app-and-connect-it-to-azure) |
+| Create the Azure resources | [Steps 6–7](#step-6--create-the-azure-resources-from-code) |
+| Create the pipelines | [Step 8](#step-8--create-the-two-pipelines) |
+| Run it | [Step 9](#step-9--run-the-cicd-pipeline-for-the-first-time) |
+| Add a production approval | [Step 10](#step-10--add-a-human-approval-before-production) |
+| Protect `main` | [Step 11](#step-11--protect-main-with-branch-policies) |
+| Prove it works | [Step 12](#step-12--verify-the-application-is-really-running) |
+| Change something later | [Step 13](#step-13--customising-it-for-your-own-setup) |
+| Tear it down | [Step 14](#step-14--tear-it-down) |
+| Something broke | [Troubleshooting](#troubleshooting) |
+| Check the brief is covered | [Requirements traceability](#requirements-traceability) |
+
+---
+
+## Overview: what you are building
+
+One pipeline runs on every push to `main`, and a second one runs on every pull
+request.
+
+```mermaid
+flowchart LR
+  subgraph Pipeline["Tour of Heroes - CI-CD  (azure-pipelines.yml)"]
+    A[Build_Test<br/>restore, lint, build,<br/>unit tests, publish artifact] --> B[Container_Image<br/>build Docker image,<br/>push to ACR]
+    B --> C[Deploy_Dev<br/>Container Apps<br/>dev]
+    C --> D[Verify_Dev<br/>HTTP + version check]
+    D --> E[Deploy_Prod<br/>needs approval<br/>Container Apps<br/>prod]
+    E --> F[Verify_Prod<br/>HTTP + version check]
+  end
+  subgraph PRP["PR Validation  (azure-pipelines-pr.yml)"]
+    P1[Restore, lint, build,<br/>unit test] --> P2[Docker build<br/>no push]
+  end
+```
+
+The same image tag that is tested in dev is what runs in prod (nothing is
+rebuilt for prod).
+
+### The files, and where each one goes
+
+| This folder | You put it here | What it is |
+|---|---|---|
+| `azure-pipelines.yml` | **app repo root** | the CI/CD pipeline |
+| `azure-pipelines-pr.yml` | **app repo root** | the pull-request validation pipeline |
+| `ci/` | **app repo root, keep the structure** | job templates, scripts, karma config the YAML refers to by path |
+| `docker/` | **app repo root, keep the structure** | `Dockerfile` + `nginx.conf` referenced by the build |
+| `.dockerignore` | **app repo root** | keeps `node_modules` out of the image build context |
+| `infra/main.bicep`, `infra/params.dev.json` | **this package** (or your infra repo) | the Azure resources |
+| `scripts/deploy-infra.sh` | **this package** | wrapper for `az deployment group create` |
+| `scripts/create-branch-policies.sh` | **this package** | enforced branch protection |
+| `docs/branching-and-commits.md` | the app repo (suggested) or this package | the branching + commit convention |
+| `readme.md` | this package | this document |
+
+> **Paths matter.** The YAML calls things by path — `ci/templates/job-node-build.yml`,
+> `ci/scripts/build-and-push-image.sh`, `docker/Dockerfile`. If you move a file,
+> you change the YAML.
+
+---
+
+## Placeholders and naming
+
+Anywhere you see `<angle-brackets>`, substitute your own value and keep the
+quotes.
+
+| Placeholder | Example | Where to find it |
+|---|---|---|
+| `<org>` | `contoso` | the bit after `dev.azure.com/` in your URL |
+| `<project>` | `tour-of-heroes` | you create it in step 5 |
+| `<app-repo>` | `angular-tour-of-heroes` | the repo you import the app into |
+| `<subscription-name>` | `Visual Studio Enterprise` | `az account list -o table` |
+| `<resource-group>` | `rg-frontier-tour-of-heroes` | you create it in step 6 |
+
+The defaults baked into the files (**you can keep them for the exercise**):
+
+| Name | Default | Where it must match |
+|---|---|---|
+| Service connection | `arm-frontier-tour-of-heroes` | exact name in Project settings → Service connections, and `azureServiceConnection` in `ci/variables/common.yml` |
+| Resource group | `rg-frontier-tour-of-heroes` | `resourceGroupName` in `common.yml`, and what you deploy in step 6 |
+| Azure Container Registry | `frontieracrdev01` | `acrName` in `common.yml`, and `acrName` in `infra/params.dev.json` (globally unique — likely rename) |
+| Image repository in the registry | `tour-of-heroes` | `imageRepository` in `common.yml` |
+| Container Apps | `app-tour-of-heroes-dev`, `app-tour-of-heroes-prod` | `containerAppDevName` / `containerAppProdName` in `common.yml`, and `infra/params.dev.json` |
+| Protected branch | `main` | `mainBranch` in `common.yml`, and the branch you rename to in step 5 |
+
+---
+
+## Step 1 — Install the tools
+
+You need three things. Skip what you already have (each check is shown first).
+
+**1.1 Git**
+
+```bash
+git --version
+```
+
+If missing: <https://git-scm.com/downloads>.
+
+**1.2 The Azure CLI**
+
+```bash
+az version
+```
+
+If that says "not recognised", install it:
+
+| Your OS | Install with |
+|---|---|
+| Windows | `winget install -e --id Microsoft.AzureCLI` (or download from <https://learn.microsoft.com/cli/azure/install-azure-cli-windows>) |
+| macOS | `brew update && brew install azure-cli` |
+| Ubuntu / Debian | `curl -sL https://aka.ms/InstallAzureCLIDeb \| sudo bash` |
+
+Close and re-open your terminal afterwards, then re-run `az version` — it must
+print JSON including `"azure-cli": "2.x.x"`.
+
+**1.3 The Azure DevOps CLI extension**
+
+```bash
+az extension add --name azure-devops
+az extension list -o table      # must list azure-devops
+```
+
+**1.4 Bicep and Docker — you do *not* need to install these**
+
+* `az bicep ...` installs the Bicep CLI on first use, automatically. That is the
+  form used throughout this document.
+* The Docker image is built **on the Azure-hosted agent** by Microsoft-hosted
+  pipeline tasks. You never need Docker on your laptop.
+
+**1.5 (Optional) Node 10, to run the app's unit tests locally**
+
+The application is Angular 6 (2018) and only builds on Node 10. The pipeline
+installs Node `10.24.1` itself, so this is only if you want a local loop — use
+[NVM](https://github.com/coreybutler/nvm-windows) and
+`nvm install 10.24.1`. If you don't, don't: step 9 tests it for you.
+
+> The pipeline pins Node 10 on purpose: Angular 6 / webpack 4 / node-sass 4 fail
+> on Node 12+. Do not "tidy up" that version number.
+
+---
+
+## Step 2 — Sign in to Azure from the command line
+
+```bash
+az login
+```
+
+A browser opens; sign in with the account that has access to your Azure
+subscription. It prints a JSON list of every subscription you can reach.
+
+**Pick the subscription the app will live in:**
+
+```bash
+az account set --subscription "<subscription-name>"
+az account show -o table                # confirms name + id
+```
+
+**Check you can actually create things there** (this also gives you the
+resource group for step 6):
+
+```bash
+az group create --name rg-frontier-tour-of-heroes --location eastus
+az provider register --namespace Microsoft.App       # Container Apps
+```
+
+| Outcome | What it means |
+|---|---|
+| The group is created | you are good — you need **Owner**, or **Contributor** on the subscription plus permission to assign roles |
+| `AuthorizationFailed` / `does not have authorization to perform action Microsoft.Resources/subscriptions/resourceGroups/write` | wrong account or wrong subscription — `az logout` then `az login` with the right one |
+| `NeedToRegisterMicrosoft.AppRegistrationProvider` / Container Apps errors later | run the `az provider register` line, wait ~60 s |
+
+> If your organisation requires it, `az login` will prompt for MFA. If the
+> browser flow is blocked, use `az login --use-device-code`.
+
+---
+
+## Step 3 — Give the command line access to Azure DevOps
+
+**This is the step people get stuck on, and no error message mentions it.**
+
+`az login` authorises the CLI against **Azure**. Azure DevOps is a **different
+security boundary**, so every `az repos`, `az pipelines`, `az boards` command
+fails with a wall of XML until you do this part. There are two ways in; use the
+PAT one.
+
+**3.1 Create a Personal Access Token**
+
+1. Go to `https://dev.azure.com/<org>` → (top right) **User settings** →
+   **Personal access tokens** → **+ New Token**.
+2. Settings:
+
+   | Field | Value |
+   |---|---|
+   | Name | `cli-<your-initials>` |
+   | Organization | `All accessible organizations` |
+   | Scope | **Custom defined** → tick these |
+
+   | Area | Permission |
+   |---|---|
+   | Code | Read, write, & manage |
+   | Agent Pools (or Build) | Read, write, & manage |
+   | Project and Team | Read, write, & manage |
+   | Security | Read, write, & manage (needed to read the service connection's service principal) |
+
+3. Set an expiry (7 days is plenty) and click **Create**.
+4. **Copy the token immediately** — the page never shows it again. Keep it in a
+   password manager. It is a password: never commit it, never paste it into an
+   issue.
+
+**3.2 Hand it to the CLI**
+
+`az devops login` reads the token from an environment variable (Linux/macOS) or
+from stdin (any OS). Do **not** put it on the command line — it would sit in
+your shell history.
+
+Linux / macOS / Git Bash:
+
+```bash
+export AZURE_DEVOPS_EXT_PAT='<your-pat>'
+az devops login --organization https://dev.azure.com/<org>
+```
+
+*Alternatively*: `echo '<your-pat>' | az devops login --organization https://dev.azure.com/<org>`
+
+**Clear it when you have finished the steps below** (each command runs in a new
+shell anyway, so you will normally re-set it per session):
+
+```bash
+unset AZURE_DEVOPS_EXT_PAT       # bash
+# PowerShell: Remove-Item Env:AZURE_DEVOPS_EXT_PAT
+```
+
+Windows PowerShell - paste at the prompt so the token never lands in a script
+file or your shell history:
+
+```powershell
+$env:AZURE_DEVOPS_EXT_PAT = Read-Host "Paste PAT"   # type/paste, then Enter
+az devops login --organization https://dev.azure.com/<org>
+Remove-Item Env:AZURE_DEVOPS_EXT_PAT                # login is cached, clear it
+```
+
+`az devops login` picks the token up from `AZURE_DEVOPS_EXT_PAT` automatically
+(you can also pipe it: `Read-Host "Paste PAT" | az devops login --organization https://dev.azure.com/<org>`),
+and it stores the credential in the OS credential store, so clearing the
+variable afterwards does not log you out.
+
+**3.3 Test it**
+
+```bash
+az devops project list --organization https://dev.azure.com/<org> -o table
+```
+
+You should see a table of projects.
+
+| If you still see | Do |
+|---|---|
+| `TF400813 … Resource not available for anonymous access` / `VS402582` | the token wasn't picked up → re-set the env var in *this same* terminal and re-run `az devops login` |
+| `A generic error occurred ... Token` | the token expired or lacks the scope → make a new one |
+| `Azure Active Directory authentication is not supported` | use a PAT, or `az devops login --use-azure-ad` (works for AAD-registered orgs) |
+
+---
+
+## Step 4 — Save the organisation so you can stop typing it
+
+```bash
+az devops configure --defaults organization=https://dev.azure.com/<org>
+az account set --subscription "<subscription-name>"     # re-set: new shell
+az config get                                                   # shows both defaults
+```
+
+From now on `az repos …`, `az pipelines …` and `az deployment group create …`
+work with no `--organization` / `--subscription` arguments. Run
+`az devops configure --list` to see what is stored, and re-run this step whenever
+you start a fresh terminal.
+
+---
+
+## Step 5 — Create the project, import the app, and connect it to Azure
+
+Do these four things in order. They all live in one step because each one is
+referenced by a file in this package.
+
+### 5.1 Create the Azure DevOps project
+
+Browser (recommended for a one-off — you get to see the options):
+`https://dev.azure.com/<org>` → **New project** → name it
+`tour-of-heroes`, visibility **Private**, summary "Tour of Heroes CI/CD",
+**Advanced** → Version control system **Git** → **Create**.
+
+Command line:
+
+```bash
+# add --process "Agile" | "Basic" | "Scrum" | "CMMI" if you need a specific
+# work-item process; it makes no difference to these pipelines.
+az devops project create --name tour-of-heroes --visibility private
+az devops project show --project tour-of-heroes -o table
+```
+
+### 5.2 Import the Angular application
+
+Bring in the sample application under test (any fork of
+`johnpapa/angular-tour-of-heroes` will do):
+
+```bash
+az repos create --name angular-tour-of-heroes --project tour-of-heroes
+git clone https://github.com/johnpapa/angular-tour-of-heroes.git
+cd angular-tour-of-heroes
+git remote set-url origin https://dev.azure.com/<org>/tour-of-heroes/_git/angular-tour-of-heroes
+git push origin master --tags
+```
+
+Git will prompt for credentials. **Use a PAT, not your password** (passwords are
+disabled for Git on Azure DevOps): username = anything (use your e-mail),
+password = a PAT with Code read/write.
+
+### 5.3 Rename the default branch `master` → `main`
+
+Upstream is `master`; the rest of this package assumes `main`.
+
+```bash
+az repos branch list --repository angular-tour-of-heroes -o table   # shows current refs
+git push origin master:main
+git push origin --delete master    # only after the default branch is switched, below
+```
+
+Then switch the default in Azure DevOps: **Repos → Branches → `master` → ••• →
+Rename branch** → `main` (or set the default directly under **Repos → Branches →
+`master` ••• → Set as default branch**). Renaming is a browser-only operation —
+`az repos update --default-branch` can point the default at a ref but does not
+rename `master` itself — so re-run the `az repos branch list` line above
+afterwards and confirm `main` is the only branch left.
+
+> The pipelines in this package trigger on **both** `main` and `master`, so if you
+> skip the rename nothing is broken — but the pull-request pipeline's branch
+> filter and the policy script both default to `main`, so rename it now while it
+> is free.
+
+### 5.4 Create the Azure service connection
+
+This is the credential the pipelines use to talk to Azure.
+
+**Project settings → Service connections → New service connection → Azure Resource
+Manager → Service principal (recommended) → Next**, then:
+
+| Field | Value |
+|---|---|
+| Scope Level | Subscription |
+| Subscription / Service principal | your own; if the dropdown is empty click **Create one in Azure Active Directory** |
+| Service principal location | leave empty |
+| Connection name | `arm-frontier-tour-of-heroes` |
+| ✔ **Grant admin permissions to resource groups or subscriptions** | **tick it** for this exercise — the pipeline needs to grant *itself* nothing, but the principal must be able to read registry credentials later |
+| Security | give your user (and the pipeline, if it runs in a restricted pool) permission to use it → **Verify and create** |
+
+If you'd rather use the CLI (and accept the risk): `az devops service-connection
+create` exists, but it requires the service principal's **client secret
+in plain text on the command line** and therefore in your shell history — which
+is why this guide points at the browser.
+
+Also give the service principal permission to push images: **Container Registry →
+your registry → Access control (IAM) → Add role assignment → Role:
+AcrPush → Assign access to: User, group, or service principal → find the
+service principal you just created → Save.** Do this after creating the registry in
+step 6, and see step 7 for the command that finds the principal's object id.
+
+Also **disable admin user** on the registry (Networking or Keys pane → Admin user
+= Disabled). The pipeline authenticates with Azure AD instead; leaving admin
+enabled means an image-pull password exists that nobody rotates.
+
+---
+
+## Step 6 — Create the Azure resources from code
+
+**Open a terminal in this `azure-devops-pipeline` folder** (the one containing
+this readme and `infra/`), then:
+
+```bash
+export SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+export RESOURCE_GROUP="rg-frontier-tour-of-heroes"       # created in step 2
+export LOCATION="eastus"                                 # must match the group's region
+
+az deployment group create \
+  --name "tour-of-heroes-infra-$(date +%Y%m%d%H%M)" \
+  --resource-group "$RESOURCE_GROUP" \
+  --template-file infra/main.bicep \
+  --parameters infra/params.dev.json \
+  --parameters acrName=frontieracrdev01 \
+  --verbose
+```
+
+**Recommended: use the wrapper**, which checks your inputs first and prints the
+deployment outputs when it finishes:
+
+```bash
+bash scripts/deploy-infra.sh
+```
+
+The wrapper takes **no command-line flags** — you change its behaviour with
+environment variables (it defaults to the same resource group, region and
+parameter file as the block above, and it does not pass `--name`, so Azure names
+the deployment `main`):
+
+```bash
+# all optional — shown with their defaults
+RESOURCE_GROUP="rg-frontier-tour-of-heroes" \
+LOCATION="eastus" \
+USE_PARAMS_FILE=1 \
+bash scripts/deploy-infra.sh
+```
+
+Expect 5–10 minutes. The deployment creates:
+
+- Log Analytics workspace,
+- Container Apps **managed environment**,
+- Azure Container Registry (admin user disabled),
+- a **user-assigned managed identity** granted **AcrPull** on the registry, which
+  lets the Container Apps pull images without any registry password,
+- two Container Apps (`dev` and `prod`), each listening on **8080** with an HTTP
+  ingress and a `/healthz` probe.
+
+What you can change in `infra/params.dev.json`: `acrName`, the app names,
+`targetPort`, `acrSku`, replica counts, `containerCpu` (`0.25`/`0.5`/`1`/`2`),
+`containerMemory`. See `infra/main.bicep` for the full list with descriptions.
+
+> The apps start from a placeholder image (`mcr.microsoft.com/azuredocs/containerapps-helloworld`).
+> That is deliberate: the pipeline replaces the image on its first deploy run.
+
+---
+
+## Step 7 — Record the outputs
+
+```bash
+# --name is "main" if you used scripts/deploy-infra.sh, or the --name value you
+# passed to `az deployment group create` if you typed it yourself.
+az deployment group show \
+  --name main \
+  --resource-group "$RESOURCE_GROUP" \
+  --query properties.outputs -o json
+```
+
+If you forget the name, list the deployments in the group and read the `Name`
+column (`az deployment group list --resource-group "$RESOURCE_GROUP" --output table`,
+or the **Deployments** blade of the resource group in the portal).
+
+Write these down — step 12's manual check uses two of them:
+
+| Output | Why |
+|---|---|
+| `devUrl` | the dev app URL (e.g. `https://app-tour-of-heroes-dev.<region>.azurecontainerapps.io`) |
+| `prodUrl` | the prod app URL |
+| `acrLoginServer` | `<acr>.azurecr.io` |
+| `containerAppsEnvironmentId` | only needed if you go looking in the portal |
+
+If you used `scripts/deploy-infra.sh`, it already printed these same values at the
+end of the run (as an Azure CLI table), so you do not need the `az deployment
+group show` command above unless you want them again later.
+
+---
+
+## Step 8 — Create the two pipelines
+
+**8.1 Copy the pipeline files into the app repository** and push them to `main`:
+
+```bash
+cd <wherever angular-tour-of-heroes lives>
+# from the azure-devops-pipeline folder:
+cp azure-pipelines.yml azure-pipelines-pr.yml .dockerignore .
+cp -r ci docker docs .
+git add azure-pipelines.yml azure-pipelines-pr.yml .dockerignore ci docker docs
+git commit -m "ci: add Azure DevOps CI/CD and PR validation pipelines"
+git push origin main
+```
+
+Keep `ci/` and `docker/` with their internal structure — the YAML addresses
+those files by path.
+
+**8.2 Create pipeline 1 (the CI/CD one):**
+
+```bash
+az pipelines create \
+  --name "Tour of Heroes - CI-CD" \
+  --description "Build, test, containerise, deploy to dev and prod" \
+  --repository angular-tour-of-heroes \
+  --repository-type tfsgit \
+  --branch main \
+  --yml-path azure-pipelines.yml \
+  --skip-initial-run
+```
+
+**8.3 Create pipeline 2 (pull-request validation):**
+
+```bash
+az pipelines create \
+  --name "PR Validation" \
+  --description "Validation checks for pull requests into main" \
+  --repository angular-tour-of-heroes \
+  --repository-type tfsgit \
+  --branch main \
+  --yml-path azure-pipelines-pr.yml \
+  --skip-initial-run
+```
+
+**8.4 Confirm both exist:**
+
+```bash
+az pipelines list -o table
+```
+
+> **Why two pipelines?** A pipeline triggered by an unmerged pull request must
+> never be able to reach the registry or an environment. Keeping the "safe" steps
+> in `azure-pipelines-pr.yml` makes that structurally impossible instead of a
+> matter of care.
+>
+> If `az pipelines create` isn't available in your extension version: **Pipelines
+> → New pipeline → Azure Repos Git → `<app-repo>` → Existing Azure Pipelines YAML
+> file → pick the file → Configure → Save and run**, once per file. The CLI flags are
+> equivalent (`az pipelines create --help` lists them).
+>
+> Note the difference between the two "names": `--name` above is what the
+> **pipeline** is called (and what branch policies and `az pipelines run --name`
+> refer to). The top-level `name:` inside each YAML file is unrelated — it sets
+> the **build number** format (`212.1`, `PR-3`, …), which is also where
+> `<Build.BuildId>` in the image tag comes from.
+>
+> Flag names in the Azure DevOps CLI change between extension versions. If any
+> flag above is rejected, re-run the same command with `--help` appended
+> (`az pipelines create --help`) and match the names, or create the pipeline in
+> the console using the route described at the end of step 8.
+
+---
+
+## Step 9 — Run the CI/CD pipeline for the first time
+
+Do this **before** adding branch policies — the policies point at the pull-request
+pipeline by name, which only exists after step 8.
+
+```bash
+az pipelines run --name "Tour of Heroes - CI-CD" --branch main
+
+# the pipeline ID is printed by `az pipelines create` in step 8; it's also the
+# number at the end of that pipeline's URL in the console
+az pipelines runs list --pipeline-ids <pipeline-id> --output table
+az pipelines runs show --id <run-id> --output table
+```
+
+(Or: **Pipelines → All → Tour of Heroes - CI-CD → Run new pipeline → Run**.)
+
+What should happen, in order:
+
+| Stage | Runs | Expected time |
+|---|---|---|
+| `Build_Test` | Node 10.24.1, cached `npm ci`, TSLint, `ng build --prod`, Karma unit tests headless with coverage, publishes the `drop` and `build-info` artifacts | 3–6 min |
+| `Container_Image` | builds `docker/Dockerfile`, pushes `<acr>.azurecr.io/tour-of-heroes:1.0.<RunId>` (plus `latest` on the main branch) | 2–4 min |
+| `Deploy_Dev` | `az containerapp update` to the new tag, waits for a ready replica | 2–4 min |
+| `Verify_Dev` | `GET /healthz` = 200, page contains `<app-root>`, `/build-info.txt` reports the tag just deployed | 1 min |
+| `Deploy_Prod` → `Verify_Prod` | same, into prod | 3–5 min |
+
+Open the app URL from step 7 — you should see the Tour of Heroes page, and
+`<your-dev-url>/build-info.txt` should show `version=1.0.<RunId>`.
+
+**Two things you may see the first time:**
+
+1. `Deploy_Dev` fails with `ResourceNotFound` on the container app → the resource
+   group / names in `ci/variables/common.yml` do not match what you deployed in
+   step 6. Fix `common.yml`, commit, push, re-run.
+2. `Container_Image` fails with `unauthorized` on push → you skipped the **AcrPush**
+   role assignment in step 5.4.
+
+---
+
+## Step 10 — Add a human approval before production
+
+The prod stages are declared with `environment: prod`. Environments are created
+once, by hand:
+
+**Pipelines → Environments → + Create environment** → name it exactly `prod`,
+scope **Azure Resource Manager**, approved approver = yourself (and whoever else
+should sign off) → **Create**.
+
+Then **Pipelines → Environments → prod → Protection → Approvals and
+supervisory inspections → + Enable approvals** → set "Required approvers" to your
+list. Do the same on the `dev` environment if you want dev gated too (not
+required).
+
+Effect: `Deploy_Prod` sits in **Waiting**, and a **Pending approval** banner
+appears on the run. Approve it — in the browser, or:
+
+```bash
+az pipelines runs list --pipeline-ids <pipeline-id> --output table
+# approvals themselves are console-only today: Pipelines → the run → Review pending checks
+```
+
+There is no production approval in the dev path by design: dev should be a fast,
+automatic loop.
+
+---
+
+## Step 11 — Protect `main` with branch policies
+
+`docs/branching-and-commits.md` *describes* the convention; this makes Azure
+DevOps *enforce* it. Read section 4 of that document once — it explains
+permissions versus policies — then run the script.
+
+```bash
+export AZURE_DEVOPS_ORG="<org>"
+export AZURE_DEVOPS_PROJECT="tour-of-heroes"
+export AZURE_DEVOPS_REPO="angular-tour-of-heroes"
+export PROTECTED_BRANCH_REF="refs/heads/main"
+export PR_PIPELINE_NAME="PR Validation"      # exactly the name from step 8.3
+bash scripts/create-branch-policies.sh
+```
+
+It creates five blocking policies on `main`:
+
+| Policy | Effect |
+|---|---|
+| Build validation → `PR Validation` | a PR cannot merge until that pipeline is green |
+| Require 1 reviewer, resets on new pushes | no self-merges, and approvals can't be pre-emptively granted |
+| Require comment resolution | feedback must be addressed |
+| Require linked work items | every change is traceable to a Board item |
+| Limit merge strategy (squash) | `main` history is one commit per PR |
+
+The script attempts each policy independently and **never aborts the run**: if
+the CLI extension on your machine spells a flag differently, it prints exactly
+which policy is missing and the console path to set it by hand. Finish by working
+through the printed checklist and comparing it against
+**Repos → `<app-repo>` → Branches → `main` → Branch policies** — the checklist is
+authoritative.
+
+Then prove them (the script's output ends with these commands): open a dummy PR,
+confirm the required check appears, confirm "Complete" is blocked with 0
+approvals, break a test and confirm the check goes red. Then abandon the PR.
+
+---
+
+## Step 12 — Verify the application is really running
+
+The pipeline already does this for you (the `Verify_Dev` / `Verify_Prod` stages
+run `ci/scripts/verify-deployment.sh`). To run the identical checks yourself:
+
+**12.1 From the repository, pointed at a URL** (works on any machine with `curl`):
+
+```bash
+export PROBE_URL="https://app-tour-of-heroes-dev.<region>.azurecontainerapps.io"
+export EXPECTED_VERSION="1.0.<RunId-that-was-deployed>"
+bash ci/scripts/verify-deployment.sh
+```
+
+**12.2 Or let the script find the URL through `az`** (needs step 2's login):
+
+```bash
+export RESOURCE_GROUP="rg-frontier-tour-of-heroes"
+export CONTAINER_APP_NAME="app-tour-of-heroes-dev"
+export EXPECTED_VERSION="1.0.<RunId>"
+bash ci/scripts/verify-deployment.sh
+```
+
+**12.3 If it fails, use plain curl to find out which check broke** — the three
+checks the script makes, in order:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' "$PROBE_URL/healthz"    # expects 200
+curl -sS "$PROBE_URL/" | grep -o '<app-root>'                     # expects the app shell
+curl -sS "$PROBE_URL/build-info.txt"                              # expects version=1.0.<RunId>
+```
+
+| Symptom | Meaning |
+|---|---|
+| `000` or connection refused | app not up yet, or ingress/FQDN wrong |
+| 200 on `/healthz` but curl for `<app-root>` finds nothing | nginx is serving its default page — the built files didn't make it into the image (check the Dockerfile `COPY` step) |
+| `build-info.txt` reports an older version | the deployment didn't actually roll — look at `Deploy_*` logs, and Container Apps → Live view → Revisions |
+| `build-info.txt` is 404 | old image without the file, or `RequireBuildInfo` handling — rebuild the image |
+
+Tuning knobs (all optional env vars on that script): `HEALTH_PATH` (default
+`/healthz`), `APP_PATH` (`/`), `BUILD_INFO_PATH` (`/build-info.txt`),
+`MARKER` (`app-root`), `MAX_WAIT_SECONDS` (`180`), `RETRY_DELAY` (`10`),
+`RequireBuildInfo` (`true`).
+
+---
+
+## Step 13 — Customising it for your own setup
+
+Nearly everything is in **one** file: `ci/variables/common.yml`.
+
+| Variable | Default | Notes |
+|---|---|---|
+| `acrName` | `frontieracrdev01` | must **equal** `acrName` in `infra/params.dev.json` and be globally unique |
+| `resourceGroupName` | `rg-frontier-tour-of-heroes` | must equal what you deployed |
+| `containerAppDevName` / `containerAppProdName` | `app-tour-of-heroes-dev` / `-prod` | must equal the names in `params.dev.json` |
+| `azureServiceConnection` | `arm-frontier-tour-of-heroes` | must equal the service connection's name |
+| `mainBranch` | `main` | the trigger branch used in docs and policy defaults |
+| `imageRepository` | `tour-of-heroes` | folder *inside* the registry |
+| `versionMajor` / `versionMinor` | `1` / `0` | tag is `major.minor.<RunId>` |
+| `continueOnLintError` | `'true'` | `false` makes TSLint failures fail the build (flip it once the old rules are cleaned up) |
+| `continueOnAuditError` | `'true'` | `false` fails the build on `npm audit` findings |
+| `vmImage` | `ubuntu-22.04` | hosted agent — no self-hosted agent needed |
+
+Code coverage is already published: `PublishCodeCoverageResults@2` reads
+`$(Build.ArtifactStagingDirectory)/coverage/cobertura.xml` (the template locates
+the Cobertura file that Karma writes into `coverage/` and copies it there), and
+JUnit XML results are published by `PublishTestResults@2`. Set
+`failIfCoverageEmpty: true` on that task if you want an empty coverage report to
+fail the build.
+
+| Want to | Change |
+|---|---|
+| Deploy web/ZIP instead of a container | replace `Container_Image`/`Deploy_*` with an App Service Deploy task (the app is a static SPA, so it works) — the Docker approach was chosen because container apps are the current Azure recommendation and the pipeline is portable |
+| Add the existing Protractor E2E tests as a second job with a self-hosted agent (needs a browser) | `azure-pipelines-pr.yml` already has a commented placeholder stage |
+| Run nightly | add a `schedules:` cron trigger to `azure-pipelines.yml` |
+| Gate deploys on a health check before shifting traffic | Container Apps canary revision + `az containerapp revision set-active` in `ci/scripts/deploy-containerapp.sh` |
+| Use a private Build pool | change `vmImage` to your pool name in the templates (self-hosted Linux agents must have Docker and Chrome) |
+
+**On Node 10.** Angular 6 / Angular CLI 6 / webpack 4 do not build on Node 17+
+(`ERR_OSSL_EVP_UNSUPPORTED`). The pipeline installs Node `10.24.1` via
+`NodeTool@0` and builds the image `FROM node:10.24.1`. That version is EOL. The
+long-term fix is upgrading the application (`ng update`), then changing two
+numbers: `nodeVersion` in `ci/templates/job-node-build.yml` and the `FROM` line
+in `docker/Dockerfile`.
+
+**Versioning strategy in one paragraph.** `versionMajor.versionMinor.$Build.BuildId`
+(produced by `ci/templates/job-node-build.yml`) is the image tag; `latest` is
+only ever pushed from `main`, so the two are equivalent; the immutable tag is
+recorded on the build, in the release record and in `/build-info.txt` served by
+the running app. Deploying prod reuses the identical tag. Rollback = re-run the
+deploy with an older tag.
+
+---
+
+## Step 14 — Tear it down
+
+```bash
+az group delete --name rg-frontier-tour-of-heroes --yes --no-wait
+```
+
+Then in Azure DevOps: **Pipelines → each pipeline → ⋯ → Delete** (and **Repos →
+Branches → main → Branch policies** → remove the policies if you kept the repo).
+Revoke the PAT: **User settings → Personal access tokens → ⋯ → Revoke**.
+Delete the service principal in Entra ID if you created one for this.
+
+---
+
+## Troubleshooting
+
+| Error / symptom | Cause and fix |
+|---|---|
+| `az pipelines`/`az repos`: `TF400813`, `VS402582`, or walls of `TeamFoundation` XML | you did not run step 3.1–3.2, or the PAT env var isn't set in *this* terminal |
+| `az devops login`: `A generic error occurred` | expired/scope-limited PAT — mint a new one with the scopes in step 3.1 |
+| `az pipelines create`: `Could not automatically queue…` / name collisions | use a unique `--name`; `az pipelines list` to see what exists |
+| Pipeline creation fails: "YAML file not found" | you pushed the files to `master` but ran `az pipelines create --branch-name main` (step 5.3 not done?) |
+| `Unable to retrieve configuration… YAML validation failed` | a typo in the YAML — click **Issues** in the editor; often a mis-indented `- task:` |
+| `GetAuthorsListForResource` / `Object of type 'NoneType' is not iterable` in `Prepare variables` | you set `continueOnLintError` to `True` — Azure Pipelines booleans are lowercase `true`/`false`; keep the quotes as in `ci/variables/common.yml` |
+| `StageContainerName must be specified` in `Container_Image` | `ACR_REPOSITORY` unset/mispelled — check `imageRepository` in `common.yml` |
+| `denied: requested access to the resource is denied` on `docker push` | the service connection's principal lacks **AcrPush** on the registry (step 5.4) |
+| `docker build` fails: `npm ci` errors `EINTEGRITY` / `No matching version` for `node-sass` | Node version not pinned — confirm `NodeTool@0` step and `node:10.24.1` in `docker/Dockerfile` |
+| Karma: `Cannot start Chrome` / `No binary for ChromeHeadless` | the run must use `ci/karma/karma.ci.conf.js` (which defines the `ChromeHeadlessNoSandbox` launcher), not the app's root `karma.conf.js`. Inside the **Run unit tests in headless Chrome (with code coverage)** step of the `CI / Build & Test` job, `node ci/scripts/prepare-karma-ci.js` repoints `angular.json` at it — check that step's log for what it rewrote |
+| Unit tests hang and never finish | `--no-watch` (i.e. `singleRun: true`) wasn't applied — see the same prepare step |
+| `npm ci` with `--legacy-peer-deps` error under npm 6 | `ci/templates/job-node-build.yml` only passes it when `npm --version` major ≥ 7 — if you edited that condition, put it back |
+| Build fails, and `node --version` output is in the log only | that step logs its version so you can match the pipeline's Node version against what you expect, to make Node version mismatch easy to spot |
+| `az containerapp update`: `ResourceNotFound` | container app name / resource group mismatch with `common.yml` |
+| Deploy "succeeds" but `Wait for a ready replica` times out with **No active revisions** | the registry credentials are wrong: confirm the identity created by the Bicep file has **AcrPull** and the app's `image` really points at your registry |
+| `Deploy_Prod` stuck in **Waiting** | expected: you need an approver on the `prod` environment (step 10) |
+| `Verify_*` fails `build-info` mismatch | the app is still serving the old image (rollout not finished) or the deploy targeted a different app — see step 12.3's three-step curl test |
+| `az repos policy … create` fails with `Unrecognized arguments` | the azure-devops extension changed flag names — `az repos policy <type> create --help`, or set that one policy in the console (step 11 prints the path) |
+| Branch policy created but never runs a pipeline | build validation points at the wrong pipeline definition (step 11) or the pipeline's YAML `pr:` block doesn't include `main` |
+| Container App restarts then reports `ImagePullBackOff` | the image tag was deleted from ACR, or ACR firewall; the identity needs AcrPull |
+| Pipeline works, but the running app is stale | check the tag in **Container Apps → Settings → Container** matches the tag in the ACR repository and the deploy stage's log line "Deploying" |
+
+---
+
+## What I could not verify in this environment
+
+Honesty about what was and wasn't checked, so you know where to be careful:
+
+| Verified | How |
+|---|---|
+| `infra/main.bicep` compiles | `bicep build` exits 0 with no diagnostics (Bicep 0.49). `params.dev.json` keys were diffed against the declared parameters |
+| Bicep has no decimal `number` type for parameters | so CPU is declared as a **string** parameter (`containerCpuRaw`, `@allowed` values `"0.25"`/`"0.5"`/`"1"`/`"2"`) and converted with `json()` inside the template. Passing a bare decimal such as `0.5` is rejected at compile time |
+| Every shell script parses | `bash -n` clean on all five (`deploy-infra.sh`, `create-branch-policies.sh`, `build-and-push-image.sh`, `deploy-containerapp.sh`, `verify-deployment.sh`) |
+| Every JS file parses | `node --check` clean on all three (`ci/scripts/prepare-karma-ci.js`, `ci/scripts/report-audit.js`, `ci/karma/karma.ci.conf.js`) |
+| YAML files are structurally consistent | checked with a purpose-written Node validator (no YAML parser could be installed on this machine). It checks: no tab indentation; balanced quotes; every `${{ … }}` and `$[ … ]` expression closed; every `parameters.<name>` used in a template is declared in that template; every `template:`/`scriptPath:`/`filePath:` reference resolves to a file that exists in this folder; every `$[ dependencies.<stage> …]` names a stage that exists in the same pipeline. All 7 YAML files pass with 0 findings |
+| …and what that check does **not** cover | it is not a full YAML parser: it does not detect duplicate mapping keys, does not type-check values, and cannot validate semantics that Azure Pipelines itself defines. The Azure DevOps YAML editor still runs the authoritative validation when you save (step 8 lets you open either file in it **without** saving; the first run in step 9 is the real test) |
+| Requirement coverage | every mandatory bullet maps to a named stage/job/step — table below |
+
+| Not verified | Why | Consequence |
+|---|---|---|
+| End-to-end pipeline run | no Azure subscription/DevOps org available here | expect first-run friction in exactly the two places called out in step 9 |
+| `az …` commands as executed | this machine has no Azure CLI installed | the flags come from current Microsoft docs; treat `az repos policy` flags as best-effort **by design** (the script prints fallback instructions), and use `--help` when a flag differs |
+| `docker build` | no Docker daemon here | Dockerfile logic reviewed line by line, and paths traced against `angular.json` (`outputPath: "dist"`) and the built artefact name (`main.<hash>.bundle.js`) |
+| Karma shim on Angular 6 CLI exactly | no Angular 6 install available | `prepare-karma-ci.js` appends a custom launcher with a presence probe (it fails loudly rather than silently if the source file shape changed); `karma.ci.conf.js` is the documented alternative for the same job |
+
+---
+
+## Requirements traceability
+
+| Requirement from the brief | Where it is satisfied |
+|---|---|
+| New Azure DevOps project | step 5.1 |
+| Angular application in an Azure DevOps git repo | step 5.2–5.3 |
+| Branching strategy and commit practices | `docs/branching-and-commits.md` + step 11 enforcement |
+| Trigger pipeline on code change | `azure-pipelines.yml` `trigger:` on `main`/`master`, batched |
+| Restore dependency packages | `Build_Test` → `ci/templates/job-node-build.yml` (`npm ci` + `Cache@2`) |
+| Build the Angular application | same template, `ng build --prod` |
+| Run unit tests | same template, Karma + Chrome headless, coverage in Cobertura |
+| Publish artifacts | same template → two pipeline artifacts: `drop` (the built SPA, `index.html` at the artifact root) and `build-info` (the `build-info.txt` used by the verify step) |
+| Build a Docker image | `Container_Image` → `docker/Dockerfile` (multi-stage) |
+| Push to a container registry | same stage → ACR, via `ci/scripts/build-and-push-image.sh` |
+| Deploy to a target environment | `Deploy_Dev` / `Deploy_Prod` → `ci/scripts/deploy-containerapp.sh` |
+| Deploy using versioned images | `<major>.<minor>.<RunId>` immutable tags; `latest` only from `main`; prod reuses the tested tag |
+| Verify application is running after deployment | `Verify_Dev` / `Verify_Prod` → `ci/scripts/verify-deployment.sh` (azure state + `/healthz` + `<app-root>` marker + version match) |
+
+Optional extras included:
+
+| Optional item | Where |
+|---|---|
+| Code coverage | `Build_Test` writes `coverage/` (Cobertura) and `PublishCodeCoverageResults@2` publishes it to the build summary (step 13 explains how to make an empty report fail the build) |
+| Image/registry details + tagging | step 13, "Versioning strategy" |
+| IaC to create the environment | `infra/main.bicep` + `params.dev.json` + `scripts/deploy-infra.sh` (step 6) |
+| Branch policies | `scripts/create-branch-policies.sh` (step 11) |
+| Pull request validation | `azure-pipelines-pr.yml` (step 8.3) |
+| TSLint as a pipeline step | `Build_Test` (advisory by default, `continueOnLintError`) |
+| `npm audit` with a report artifact | `Build_Test` (`npm audit --json` → `npm-audit/`) |
+| Production gates | `prod` environment + approvals (step 10) |
+| E2E prep | commented Protractor stage in `azure-pipelines-pr.yml` |

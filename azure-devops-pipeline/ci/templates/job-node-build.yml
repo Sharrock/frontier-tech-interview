@@ -1,0 +1,233 @@
+# ---------------------------------------------------------------------------
+# Reusable job: restore dependencies, lint, unit test, publish artifacts.
+#
+# Used by:
+#   - azure-pipelines.yml      (CI on every push to main)
+#   - azure-pipelines-pr.yml   (pull request validation)
+#
+# Notes about the sample application (johnpapa/angular-tour-of-heroes):
+#   * It is Angular 6.0.0 (2018). Its dev dependencies (node-sass 4.x,
+#     webpack 4, tslint 5) only work on an old Node.js, and the committed
+#     package-lock.json is lockfileVersion 1 - so we must use npm 6.
+#     Node.js 10.24.1 is the last release that ships npm 6 and can build this
+#     project without source changes. That is what `nodeVersion` pins.
+#   * Unit tests are Karma/Jasmine and need Chrome; we run ChromeHeadless.
+#   * Angular 6 writes the production bundle to ./dist (not ./dist/<project>).
+#     The "Stage build output" step normalises both layouts.
+# ---------------------------------------------------------------------------
+
+parameters:
+  - name: jobName
+    type: string
+    default: build
+  - name: displayName
+    type: string
+    default: 'Build, unit test and publish'
+  - name: nodeVersion
+    type: string
+    default: '10.24.1'
+    values:
+      - '10.24.1'
+      - '14.x'
+      - '16.x'
+      - '18.x'
+      - '20.x'
+  - name: runLint
+    type: boolean
+    default: true
+  - name: runAudit
+    type: boolean
+    default: true
+  - name: runUnitTests
+    type: boolean
+    default: true
+  - name: publishAppArtifact
+    type: boolean
+    default: true
+  - name: appArtifactName
+    type: string
+    default: 'drop'
+  - name: publishTestResults
+    type: boolean
+    default: true
+
+jobs:
+  - job: ${{ parameters.jobName }}
+    displayName: '${{ parameters.displayName }}'
+    pool:
+      vmImage: $(vmImage)
+
+    steps:
+      - checkout: self
+        clean: true
+
+      # --- Toolchain ---------------------------------------------------------
+      - task: NodeTool@0
+        displayName: 'Use pinned Node.js (${{ parameters.nodeVersion }})'
+        inputs:
+          versionSpec: '${{ parameters.nodeVersion }}'
+
+      - task: Cache@2
+        displayName: 'Cache npm downloads (keyed on package-lock.json)'
+        inputs:
+          key: 'npm | "$(Agent.OS)" | package-lock.json'
+          restoreKeys: |
+            npm | "$(Agent.OS)" |
+            npm | "$(Agent.OS)"
+          path: $(npm_config_cache)
+          cacheHitVar: NPM_CACHE_RESTORED
+
+      - script: |
+          set -eu
+          node --version
+          npm --version
+          echo "npm cache hit: ${NPM_CACHE_RESTORED:-unknown}"
+
+          if npm ci --no-audit --no-fund --loglevel=error; then
+            echo "Restored dependencies with 'npm ci' (exactly what package-lock.json describes)."
+          else
+            echo "##vso[task.logissue type=warning]'npm ci' failed - falling back to 'npm install'. The build is no longer locked to package-lock.json."
+            npm install --no-audit --no-fund --loglevel=error
+          fi
+        displayName: 'Restore npm dependencies'
+
+      # --- Image version (computed once, reused by every later stage) --------
+      - bash: |
+          set -eu
+          IMAGE_TAG="$(versionMajor).$(versionMinor).$(Build.BuildId)"
+          GIT_COMMIT="$(git rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+
+          echo "Image tag    : $IMAGE_TAG"
+          echo "Git commit   : $GIT_COMMIT"
+          echo "Trigger branch: $(Build.SourceBranchName)"
+
+          # Publish as *output* variables so later stages deploy exactly this tag.
+          echo "##vso[task.setvariable variable=imageTag;isOutput=true]$IMAGE_TAG"
+          echo "##vso[task.setvariable variable=gitCommit;isOutput=true]$GIT_COMMIT"
+
+          # Make the version visible in the build list and in the ACR tag list.
+          echo "##vso[build.updatebuildnumber]$IMAGE_TAG-$GIT_COMMIT"
+
+          mkdir -p "$(Build.ArtifactStagingDirectory)/version"
+          cat > "$(Build.ArtifactStagingDirectory)/version/build-info.txt" <<EOF
+          imageTag=$IMAGE_TAG
+          gitCommit=$GIT_COMMIT
+          buildId=$(Build.BuildId)
+          buildNumber=$(Build.BuildNumber)
+          sourceBranch=$(Build.SourceBranchName)
+          requestedBy=$(Build.RequestedFor)
+          EOF
+        name: prep_version
+        displayName: 'Compute image version (major.minor.buildId)'
+
+      # --- Static analysis ---------------------------------------------------
+      - ${{ if parameters.runLint }}:
+          - script: |
+              set -eu
+              npm run lint
+            displayName: 'Lint (tslint via ng lint)'
+            continueOnError: ${{ eq(variables['continueOnLintError'], 'true') }}
+
+      - ${{ if parameters.runAudit }}:
+          - script: |
+              set -eu
+              # npm 6 `npm audit --json` is not always available, and npm 6 exits 1
+              # on *any* finding. Capture the report, then summarise it with the
+              # helper script (which never fails the build).
+              REPORT="$(Agent.TempDirectory)/npm-audit.txt"
+              npm audit --audit-level=high >"$REPORT" 2>&1 || true
+              tail -n 40 "$REPORT" || true
+              node ci/scripts/report-audit.js "$REPORT" || true
+            displayName: 'Dependency vulnerability scan (npm audit)'
+            continueOnError: ${{ eq(variables['continueOnAuditError'], 'true') }}
+
+      # --- Unit tests + coverage ---------------------------------------------
+      - ${{ if parameters.runUnitTests }}:
+          - script: |
+              set -eu
+              # Point angular.json at ci/karma/karma.ci.conf.js (headless, single run).
+              node ci/scripts/prepare-karma-ci.js
+
+              # Only needed to produce JUnit XML for the test publish step.
+              npm install --no-save --no-audit --no-fund --loglevel=error karma-junit-reporter@1.2.0 \
+                || echo "##vso[task.logissue type=warning]karma-junit-reporter could not be installed - test results will not be published in JUnit format."
+
+              # karma-chrome-launcher needs CHROME_BIN when auto-detection fails.
+              export CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+              echo "CHROME_BIN=$CHROME_BIN"
+
+              # The browser name must match the custom launcher defined in
+              # ci/karma/karma.ci.conf.js.
+              npm test -- --watch=false --code-coverage --browsers=ChromeHeadlessNoSandbox
+            displayName: 'Run unit tests in headless Chrome (with code coverage)'
+
+      # --- Publish results ---------------------------------------------------
+      - ${{ if parameters.publishTestResults }}:
+          - task: PublishTestResults@2
+            displayName: 'Publish unit test results'
+            condition: succeededOrFailed()
+            inputs:
+              testResultsFormat: 'JUnit'
+              testResultsFiles: 'test-results/*.xml'
+              searchFolder: '$(System.DefaultWorkingDirectory)'
+              mergeTestResults: true
+              testRunTitle: '${{ parameters.displayName }} - unit tests'
+              failTaskOnFailedTests: true
+
+          - script: |
+              set -eu
+              mkdir -p "$(Build.ArtifactStagingDirectory)/coverage"
+              found=no
+              COBERTURA="$(find coverage -name 'cobertura.xml' -type f 2>/dev/null | head -n 1 || true)"
+              if [ -n "${COBERTURA:-}" ]; then
+                cp "$COBERTURA" "$(Build.ArtifactStagingDirectory)/coverage/cobertura.xml"
+                found=yes
+              else
+                echo "##vso[task.logissue type=warning]No coverage/cobertura.xml found - code coverage will not be published."
+              fi
+              echo "coberturaFound=$found"
+              echo "##vso[task.setvariable variable=coberturaFound]$found"
+            displayName: 'Locate Cobertura coverage report'
+            condition: always()
+
+          - task: PublishCodeCoverageResults@2
+            displayName: 'Publish code coverage'
+            condition: and(succeededOrFailed(), eq(variables['coberturaFound'], 'yes'))
+            inputs:
+              summaryFileLocation: '$(Build.ArtifactStagingDirectory)/coverage/cobertura.xml'
+              reportDirectory: '$(Pipeline.Workspace)/s/coverage'
+              failIfCoverageEmpty: false
+
+      # --- Application build output as a pipeline artifact -------------------
+      - ${{ if parameters.publishAppArtifact }}:
+          - script: |
+              set -eu
+              # Angular 6 -> dist/, Angular 7+ -> dist/<project-name>/ (or dist/<project>/browser + server for SSR).
+              STAGE_DIR="$(Build.ArtifactStagingDirectory)/app"
+              rm -rf "$STAGE_DIR"
+              mkdir -p "$STAGE_DIR"
+
+              if [ -f dist/index.html ]; then
+                SRC=dist
+              else
+                SRC="$(find dist -mindepth 1 -maxdepth 2 -type d -exec test -f '{}/index.html' \; -print | head -n 1)"
+              fi
+
+              if [ -z "${SRC:-}" ]; then
+                echo "##[error]No built application found under ./dist (expected index.html)."
+                ls -R dist || true
+                exit 1
+              fi
+
+              echo "Copying '$SRC' to the staging directory"
+              cp -R "$SRC"/. "$STAGE_DIR"/
+              ls -la "$STAGE_DIR"
+            displayName: 'Stage build output'
+
+          - publish: '$(Build.ArtifactStagingDirectory)/app'
+            displayName: 'Publish application artifact (${{ parameters.appArtifactName }})'
+            artifact: '${{ parameters.appArtifactName }}'
+
+          - publish: '$(Build.ArtifactStagingDirectory)/version'
+            displayName: 'Publish build info artifact (build-info)'
+            artifact: 'build-info'

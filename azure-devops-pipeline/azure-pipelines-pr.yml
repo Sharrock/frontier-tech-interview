@@ -1,0 +1,83 @@
+# =============================================================================
+# azure-pipelines-pr.yml - pull-request validation pipeline.
+#
+# WHERE THIS FILE LIVES
+#   Repository root, next to azure-pipelines.yml. It is wired up either as a
+#   second pipeline (Pipelines -> New pipeline -> existing YAML file) or, more
+#   commonly, as the "build validation" check in a branch policy
+#   (readme.md step 11 - scripts/create-branch-policies.sh does it from the CLI).
+#
+# WHAT IT DOES
+#   Same restore / lint / build / unit-test steps as the main pipeline, plus a
+#   docker build so a broken Dockerfile is caught before merge. It deliberately
+#   does NOT push anything to the registry, does NOT deploy, and does NOT
+#   publish the app artifact - a pull request is not a release.
+#
+# WHY A SEPARATE FILE
+#   Keeping the "safe for strangers' branches" steps in a PR-triggered
+#   pipeline means no pipeline triggered by an unmerged branch can ever reach
+#   the registry or an environment, even by accident.
+# =============================================================================
+
+name: 'PR-$(Rev:r)'
+
+# This pipeline is only for pull requests; pushes are handled by
+# azure-pipelines.yml.
+trigger: none
+
+pr:
+  autoCancel: true            # supersede older commits on the same PR
+  draft: false                # set true if you would rather skip draft PRs
+  branches:
+    include:
+      - main
+      - master
+
+variables:
+  - template: ci/variables/common.yml
+
+stages:
+  # -------------------------------------------------------------------------
+  # STAGE 1 - restore, lint, build, unit test (no artifacts published outward)
+  # -------------------------------------------------------------------------
+  - stage: Build_Test
+    id: Build_Test
+    displayName: 'Restore, lint, build and unit test'
+    jobs:
+      - template: ci/templates/job-node-build.yml
+        parameters:
+          jobName: build
+          displayName: 'Build and unit test (PR validation)'
+          nodeVersion: '10.24.1'
+          runLint: true
+          runAudit: true
+          runUnitTests: true
+          publishAppArtifact: false   # nothing to hand off - there is no deploy
+          publishTestResults: true    # test results still show on the PR build
+          appArtifactName: drop
+
+  # -------------------------------------------------------------------------
+  # STAGE 2 - docker build only (no login, no push)
+  #
+  # pushImage: false makes the template run its build-only path, which needs
+  # no Azure credentials at all. That keeps a pull request from being able to
+  # write to the registry.
+  # -------------------------------------------------------------------------
+  - stage: Validate_Image
+    id: Validate_Image
+    displayName: 'Validate container image (build only)'
+    dependsOn: Build_Test
+    variables:
+      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+      gitCommit: $[ dependencies.Build_Test.outputs['build.prep_version.gitCommit'] ]
+    jobs:
+      - template: ci/templates/job-container-image.yml
+        parameters:
+          jobName: container_image
+          displayName: 'Docker build (no push)'
+          azureServiceConnection: $(azureServiceConnection)
+          acrRepository: '$(imageRepository)'
+          dockerfilePath: docker/Dockerfile
+          buildContext: .
+          pushImage: false      # <- no registry write from a pull request
+          publishLatestTag: false

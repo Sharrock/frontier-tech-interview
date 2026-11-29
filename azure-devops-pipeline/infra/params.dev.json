@@ -1,0 +1,42 @@
+{
+  "$schema": "https://schema.management.azure.com/schemas/2019-04-01/deploymentParameters.json#",
+  "contentVersion": "1.0.0.0",
+  "parameters": {
+    "acrName": {
+      "value": "frontieracrdev01"
+    },
+    "containerAppsEnvironmentName": {
+      "value": "cae-frontier-tour-of-heroes"
+    },
+    "logAnalyticsName": {
+      "value": "law-frontier-tour-of-heroes"
+    },
+    "containerAppDevName": {
+      "value": "app-tour-of-heroes-dev"
+    },
+    "containerAppProdName": {
+      "value": "app-tour-of-heroes-prod"
+    },
+    "acrPullIdentityName": {
+      "value": "id-frontier-tour-of-heroes-acrpull"
+    },
+    "acrSku": {
+      "value": "Basic"
+    },
+    "targetPort": {
+      "value": 8080
+    },
+    "minReplicas": {
+      "value": 1
+    },
+    "maxReplicas": {
+      "value": 3
+    },
+    "containerCpuRaw": {
+      "value": "0.5"
+    },
+    "containerMemory": {
+      "value": "1.0Gi"
+    }
+  }
+}

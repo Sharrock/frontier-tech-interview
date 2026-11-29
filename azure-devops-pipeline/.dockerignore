@@ -1,0 +1,52 @@
+# ---------------------------------------------------------------------------
+# Docker build-context exclusions.
+#
+# NOTE: this file belongs in the ROOT OF THE APPLICATION REPOSITORY (it applies
+# to the build context, which is the repo root), not next to the Dockerfile.
+# The "copy the files into your app repository" step in readme.md covers it.
+# ---------------------------------------------------------------------------
+
+# Dependencies are installed inside the image; never copy a host node_modules.
+node_modules
+**/node_modules
+
+# Build / test output is regenerated inside the image.
+dist
+**/dist
+coverage
+**/coverage
+test-results
+**/test-results
+*.tsbuildinfo
+npm-debug.log*
+yarn-error.log*
+
+# Git metadata is large and unnecessary for the build (provenance is passed in
+# as build args instead).
+.git
+.gitignore
+
+# Files that must not influence the image.
+.dockerignore
+**/Dockerfile
+docker-compose*.yml
+
+# Documentation and CI-side folders that the image build never reads.
+docs
+azure-pipelines.yml
+azure-pipelines-pr.yml
+
+# Editors / OS noise.
+.vs
+.vscode
+.idea
+*.swp
+.DS_Store
+Thumbs.db
+
+# Environment files (secrets must never be baked into an image layer).
+.env
+.env.*
+
+# The nginx config IS needed by the image (COPY docker/nginx.conf), so `docker/`
+# is deliberately NOT ignored.

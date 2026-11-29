@@ -1,0 +1,186 @@
+# =============================================================================
+# azure-pipelines.yml - build, test, package, publish and deploy the
+# Tour of Heroes Angular app to Azure Container Apps.
+#
+# WHERE THIS FILE LIVES
+#   Repository root, next to package.json. Azure DevOps is pointed at this
+#   path when the pipeline is created (readme.md step 8).
+#
+# WHAT RUNS AND WHEN
+#   * A push to the main branch (main or master) starts this pipeline.
+#   * Pull requests are handled by azure-pipelines-pr.yml instead, which does
+#     not push images or deploy anything.
+#
+# PIPELINE SHAPE
+#   Build_Test -> Container_Image -> Deploy_Dev -> Verify_Dev
+#                                                -> Deploy_Prod -> Verify_Prod
+#   Deploy_Prod is gated by the approvals configured on the "prod"
+#   environment, so nothing reaches production until somebody approves.
+#
+# COVERAGE OF THE MANDATORY REQUIREMENTS
+#   trigger on code change ................ trigger: below (+ PR pipeline)
+#   restore dependencies ................... job-node-build.yml  (npm ci)
+#   build the Angular app .................. job-node-build.yml  (ng build --prod)
+#   run unit tests ......................... job-node-build.yml  (ng test, headless)
+#   publish build artifacts ................ job-node-build.yml  (app, build-info)
+#   build a docker image ................... job-container-image.yml
+#   push to a container registry ........... job-container-image.yml (Azure ACR)
+#   deploy to a target environment ......... job-deploy.yml   (dev + prod)
+#   use versioned images ................... version = 1.0.<Build.BuildId>,
+#                                            built once in Build_Test and
+#                                            promoted unchanged dev -> prod
+#   verify app is running after deploy ..... job-verify.yml
+#
+# BEFORE THE FIRST RUN (readme.md has the details)
+#   1. ci/variables/common.yml holds the names used below: acrName,
+#      containerAppDevName, containerAppProdName, resourceGroupName,
+#      azureServiceConnection. Change them there, not here.
+#   2. Azure DevOps environments named "dev" and "prod" must exist
+#      (Pipelines -> Environments). The prod one needs an approval.
+#   3. The Azure resources must exist (infra/main.bicep, readme.md step 6).
+# =============================================================================
+
+name: '$(DayOfYear).$(Rev:r)'   # human friendly build numbers; the image
+                                # version is derived from Build.BuildId
+
+trigger:
+  batch: true                 # queue one run for a burst of pushes
+  branches:
+    include:
+      - main
+      - master
+
+# Pull requests get their own pipeline so this one only ever represents
+# something that was merged into the main branch.
+pr: none
+
+variables:
+  - template: ci/variables/common.yml
+
+stages:
+  # -------------------------------------------------------------------------
+  # STAGE 1 - install, lint, build, unit test, publish artifacts
+  # -------------------------------------------------------------------------
+  - stage: Build_Test
+    id: Build_Test
+    displayName: 'Restore, lint, build and unit test'
+    jobs:
+      - template: ci/templates/job-node-build.yml
+        parameters:
+          jobName: build
+          displayName: 'Build and unit test'
+          nodeVersion: '10.24.1'   # Angular 6 era toolchain - see template
+          runLint: true
+          runAudit: true
+          runUnitTests: true
+          publishAppArtifact: true
+          publishTestResults: true
+          appArtifactName: drop
+
+  # -------------------------------------------------------------------------
+  # STAGE 2 - build the docker image and push it to ACR
+  #
+  # The image version and commit sha were computed once in Build_Test so the
+  # same version can be followed through every later stage. `imageUri`
+  # defaults to '$(acrName).azurecr.io/$(imageRepository):$(imageTag)' inside
+  # the script (the login server is always '<acrName>.<endpointSuffix>'), and
+  # the script also publishes the pushed digest so the deploy stage can log it.
+  # -------------------------------------------------------------------------
+  - stage: Container_Image
+    id: Container_Image
+    displayName: 'Build and publish container image'
+    dependsOn: Build_Test
+    variables:
+      # Map step output variables from the previous stage into this stage.
+      # ($[...] is the runtime "expression" syntax for output variables.)
+      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+      gitCommit: $[ dependencies.Build_Test.outputs['build.prep_version.gitCommit'] ]
+    jobs:
+      - template: ci/templates/job-container-image.yml
+        parameters:
+          jobName: container_image
+          displayName: 'Build and push image to ACR'
+          # The value is a macro: it is inserted into the task input and expanded
+          # when the task runs. Names live in ci/variables/common.yml.
+          azureServiceConnection: $(azureServiceConnection)
+          acrRepository: '$(imageRepository)'
+          dockerfilePath: docker/Dockerfile
+          buildContext: .
+          pushImage: true
+          publishLatestTag: true
+
+  # -------------------------------------------------------------------------
+  # STAGE 3 - deploy to DEV
+  # -------------------------------------------------------------------------
+  - stage: Deploy_Dev
+    id: Deploy_Dev
+    displayName: 'Deploy to dev'
+    dependsOn: Container_Image
+    variables:
+      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+    jobs:
+      - template: ci/templates/job-deploy.yml
+        parameters:
+          jobName: deploy
+          displayName: 'Deploy to Container App (dev)'
+          environmentName: dev
+          containerAppName: '$(containerAppDevName)'
+          imageUri: '$(acrName).azurecr.io/$(imageRepository):$(imageTag)'
+          waitSeconds: '300'
+
+  # -------------------------------------------------------------------------
+  # STAGE 4 - verify DEV really serves the version we just deployed
+  # -------------------------------------------------------------------------
+  - stage: Verify_Dev
+    id: Verify_Dev
+    displayName: 'Verify dev deployment'
+    dependsOn: Deploy_Dev
+    variables:
+      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+    jobs:
+      - template: ci/templates/job-verify.yml
+        parameters:
+          jobName: verify
+          displayName: 'Verify dev is serving the expected version'
+          environmentName: dev
+          azureServiceConnection: $(azureServiceConnection)
+          containerAppName: '$(containerAppDevName)'
+          expectedVersion: '$(imageTag)'
+          marker: 'app-root'
+
+  # -------------------------------------------------------------------------
+  # STAGES 5 / 6 - PROD, promoted from the SAME image tag that passed dev
+  # -------------------------------------------------------------------------
+  - stage: Deploy_Prod
+    id: Deploy_Prod
+    displayName: 'Deploy to prod'
+    dependsOn: Verify_Dev
+    variables:
+      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+    jobs:
+      - template: ci/templates/job-deploy.yml
+        parameters:
+          jobName: deploy
+          displayName: 'Deploy to Container App (prod)'
+          environmentName: prod
+          azureServiceConnection: $(azureServiceConnection)
+          containerAppName: '$(containerAppProdName)'
+          imageUri: '$(acrName).azurecr.io/$(imageRepository):$(imageTag)'
+          waitSeconds: '300'
+
+  - stage: Verify_Prod
+    id: Verify_Prod
+    displayName: 'Verify prod deployment'
+    dependsOn: Deploy_Prod
+    variables:
+      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
+    jobs:
+      - template: ci/templates/job-verify.yml
+        parameters:
+          jobName: verify
+          displayName: 'Verify prod is serving the expected version'
+          environmentName: prod
+          azureServiceConnection: $(azureServiceConnection)
+          containerAppName: '$(containerAppProdName)'
+          expectedVersion: '$(imageTag)'
+          marker: 'app-root'

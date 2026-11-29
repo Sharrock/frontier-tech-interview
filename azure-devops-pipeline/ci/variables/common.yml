@@ -1,0 +1,64 @@
+# ---------------------------------------------------------------------------
+# Shared pipeline variables.
+#
+# These are the DEFAULTS that ship with the source files. Most teams change
+# `acrName`, `containerAppDevName`, `containerAppProdName` and `versionMajor`
+# once, either here (in Git) or as pipeline variables in Azure DevOps
+# (Pipeline settings -> Variables). Variables defined in the pipeline itself
+# override the values declared here for the same name.
+#
+# Secret values (none are needed here) must be stored as *secret* pipeline
+# variables, never in this file.
+# ---------------------------------------------------------------------------
+
+variables:
+  # --- Agent -----------------------------------------------------------------
+  # Pinned on purpose: this sample application is Angular 6 (2018). Newer
+  # Ubuntu images are fine today, but pinning keeps the toolchain predictable.
+  vmImage: 'ubuntu-22.04'
+
+  # --- Source application ----------------------------------------------------
+  # The branch that production is released from. A newer import of the upstream
+  # sample uses "master"; see readme.md step 5 for renaming it to "main".
+  mainBranch: 'main'
+
+  # --- Azure connection ------------------------------------------------------
+  # *Name* (not the ID) of the Azure Resource Manager service connection used by
+  # the image, deploy and verify jobs to run `az`. Create it once
+  # (readme.md step 5) with exactly this name, or change the value here.
+  azureServiceConnection: 'arm-frontier-tour-of-heroes'
+
+  # --- Container registry ----------------------------------------------------
+  # Name of the Azure Container Registry created by infra/main.bicep.
+  # Must be 5-50 characters, lowercase letters and numbers only.
+  acrName: 'frontieracrdev01'
+  # Repository name inside the registry.
+  imageRepository: 'tour-of-heroes'
+
+  # --- Image versioning strategy --------------------------------------------
+  # Images are tagged <major>.<minor>.<Build.BuildId>, e.g. 1.0.42.
+  # The tag is immutable, is attached to the build record, and is promoted
+  # unchanged from dev to prod, so what you tested is what you ship.
+  versionMajor: '1'
+  versionMinor: '0'
+
+  # --- Azure target environment ---------------------------------------------
+  # Resource group that holds the Container Apps environment and the registry.
+  resourceGroupName: 'rg-frontier-tour-of-heroes'
+  containerAppDevName: 'app-tour-of-heroes-dev'
+  containerAppProdName: 'app-tour-of-heroes-prod'
+
+  # --- Pipeline behaviour ----------------------------------------------------
+  # Keep the pipeline green on the 2018-era TSLint rules of the sample app
+  # (change to false once the code base is lint-clean).
+  continueOnLintError: 'true'
+  # Keep the pipeline green when `npm audit` reports advisories in the 2018-era
+  # dependency tree of the sample app. While 'true', the scan still runs and its
+  # report is published, but findings do not fail the build. Set it to 'false'
+  # to make the scan blocking (only practical once the tree is clean).
+  continueOnAuditError: 'true'
+
+  # --- Caching ---------------------------------------------------------------
+  # Microsoft's recommended npm cache location on hosted agents. Exposed to
+  # npm as the NPM_CONFIG_CACHE environment variable.
+  npm_config_cache: '$(Pipeline.Workspace)/.npm-cache'

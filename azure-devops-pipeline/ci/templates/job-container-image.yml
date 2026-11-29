@@ -1,0 +1,129 @@
+# ---------------------------------------------------------------------------
+# Reusable job: build the Angular application into a versioned Docker image and
+# push it to Azure Container Registry (ACR).
+#
+# Mandatory requirement coverage:
+#   * build a Docker image
+#   * push the Docker image to a container registry
+#   * use versioned Docker images           (<major>.<minor>.<buildId>)
+#
+# The job authenticates to ACR with the *same* Azure Resource Manager service
+# connection that is later used to deploy, so only one service connection has
+# to be created. `az acr login` fetches a short-lived docker login token - no
+# admin user has to be enabled on the registry.
+#
+# The build context is the repository root, so the image build is independent
+# of the CI job's npm build (a self-contained, reproducible `docker build`).
+# ---------------------------------------------------------------------------
+
+parameters:
+  - name: jobName
+    type: string
+    default: container_image
+  - name: displayName
+    type: string
+    default: 'Build and push versioned Docker image'
+  - name: azureServiceConnection
+    type: string
+    default: '$(azureServiceConnection)'
+    # Defaults to the shared variable from ci/variables/common.yml. Macro text
+    # is fine here: it is only expanded when the task runs.
+  - name: acrRepository
+    type: string
+    default: '$(imageRepository)'
+  - name: dockerfilePath
+    type: string
+    default: 'docker/Dockerfile'
+  - name: buildContext
+    type: string
+    default: '.'
+  - name: pushImage
+    type: boolean
+    default: true
+    # When false the image is only built (used by pull-request validation,
+    # which must not write to the registry).
+  - name: publishLatestTag
+    type: boolean
+    default: true
+    # Also tag/push ':latest' - only wanted from the main branch pipeline.
+  - name: dependsOn
+    type: object
+    default: []
+
+jobs:
+  - job: ${{ parameters.jobName }}
+    displayName: '${{ parameters.displayName }}'
+    dependsOn: ${{ parameters.dependsOn }}
+    pool:
+      vmImage: $(vmImage)
+
+    steps:
+      - checkout: self
+        clean: true
+
+      # ---------------------------------------------------------------------
+      # 1. Compute the full image reference.
+      #
+      # $(imageTag) is supplied by the build stage as a *stage runtime*
+      # variable, e.g. imageTag: $[ dependencies.build.outputs['prep_version.imageTag'] ]
+      # ---------------------------------------------------------------------
+      - bash: |
+          set -eu
+          TAG='$(imageTag)'
+          echo "Repository : $(imageRepository)"
+          echo "Image tag  : $TAG"
+          # Azure Pipelines leaves an undefined macro in place as literal text,
+          # so an unchanged '$(imageTag)' means the stage was not given the value.
+          case "$TAG" in
+            ''|'$(imageTag)'|'$'*)
+              echo "##[error]'imageTag' was not supplied to this stage. It must be passed from the build stage's output variable (see azure-pipelines.yml -> stageContainerImage)."
+              exit 1
+              ;;
+          esac
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9_][A-Za-z0-9_.-]*$'; then
+            echo "##[error]'imageTag' ($TAG) is not a valid Docker tag."
+            exit 1
+          fi
+        displayName: 'Validate image tag'
+
+      # ---------------------------------------------------------------------
+      # 2a. Login to ACR, build and push (main pipeline).
+      # ---------------------------------------------------------------------
+      - task: AzureCLI@2
+        displayName: 'Build and push image to ACR'
+        condition: ${{ parameters.pushImage }}
+        # `name:` is what makes the output variables the script emits
+        # (imageUri, imageDigest) addressable from the pipeline file, e.g.
+        #   $[ dependencies.Container_Image.outputs['image.imageUri'] ]
+        name: image
+        inputs:
+          azureSubscription: ${{ parameters.azureServiceConnection }}
+          scriptType: bash
+          failOnStandardError: false
+          scriptPath: ci/scripts/build-and-push-image.sh
+        env:
+          ACR_NAME: $(acrName)
+          ACR_REPOSITORY: ${{ parameters.acrRepository }}
+          IMAGE_TAG: $(imageTag)
+          GIT_COMMIT: $(gitCommit)
+          DOCKERFILE: ${{ parameters.dockerfilePath }}
+          BUILD_CONTEXT: ${{ parameters.buildContext }}
+          # Template booleans render as True/False; the script lower-cases it.
+          PUBLISH_LATEST: ${{ parameters.publishLatestTag }}
+
+      # ---------------------------------------------------------------------
+      # 2b. Build only (pull-request validation - no registry access needed).
+      # ---------------------------------------------------------------------
+      - bash: |
+          set -eu
+          docker version
+          docker build \
+            -f "${DOCKERFILE}" \
+            -t "local-build-check:${IMAGE_TAG}" \
+            .
+          docker images
+        displayName: 'Build image (no push, pull request validation)'
+        condition: ${{ not(parameters.pushImage) }}
+        env:
+          DOCKERFILE: ${{ parameters.dockerfilePath }}
+          IMAGE_TAG: $(imageTag)
