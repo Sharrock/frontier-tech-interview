@@ -27,7 +27,7 @@ trigger: none
 
 pr:
   autoCancel: true            # supersede older commits on the same PR
-  draft: false                # set true if you would rather skip draft PRs
+  drafts: false               # draft PRs do not queue validation runs (default: true)
   branches:
     include:
       - main
@@ -41,7 +41,6 @@ stages:
   # STAGE 1 - restore, lint, build, unit test (no artifacts published outward)
   # -------------------------------------------------------------------------
   - stage: Build_Test
-    id: Build_Test
     displayName: 'Restore, lint, build and unit test'
     jobs:
       - template: ci/templates/job-node-build.yml
@@ -64,12 +63,13 @@ stages:
   # write to the registry.
   # -------------------------------------------------------------------------
   - stage: Validate_Image
-    id: Validate_Image
     displayName: 'Validate container image (build only)'
     dependsOn: Build_Test
     variables:
-      imageTag: $[ dependencies.Build_Test.outputs['build.prep_version.imageTag'] ]
-      gitCommit: $[ dependencies.Build_Test.outputs['build.prep_version.gitCommit'] ]
+      # Cross-stage output variables use stageDependencies.<stage>.<job>.outputs
+      # ['<step>.<var>'] (see readme Troubleshooting).
+      imageTag: $[ stageDependencies.Build_Test.build.outputs['prep_version.imageTag'] ]
+      gitCommit: $[ stageDependencies.Build_Test.build.outputs['prep_version.gitCommit'] ]
     jobs:
       - template: ci/templates/job-container-image.yml
         parameters:
