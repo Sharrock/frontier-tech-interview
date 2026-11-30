@@ -26,6 +26,7 @@ you need is written out in full.
 | Add a production approval | [Step 10](#step-10--add-a-human-approval-before-production) |
 | Protect `main` | [Step 11](#step-11--protect-main-with-branch-policies) |
 | Prove it works | [Step 12](#step-12--verify-the-application-is-really-running) |
+| Give someone read-only access to the runs and logs | [Extras beyond the brief](#extras-beyond-the-brief) |
 | Change something later | [Step 13](#step-13--customising-it-for-your-own-setup) |
 | Tear it down | [Step 14](#step-14--tear-it-down) |
 | Something broke | [Troubleshooting](#troubleshooting) |
@@ -782,6 +783,13 @@ Tuning knobs (all optional env vars on that script): `HEALTH_PATH` (default
 `MARKER` (`my-root|app-root`), `MAX_WAIT_SECONDS` (`180`), `RETRY_DELAY` (`10`),
 `RequireBuildInfo` (`true`).
 
+**12.4 To hand someone else the evidence** — if you want a reviewer or interviewer
+to read the runs and logs for themselves instead of taking your word for it,
+[Read-only reviewer access](#read-only-reviewer-access-to-the-live-project)
+at the end of this file is the route, including the two switches a
+personal-account organisation forces on you: the Entra B2B guest step and the
+organisation's **External guest access** policy.
+
 ---
 
 ## Step 13 — Customising it for your own setup
@@ -892,6 +900,7 @@ Delete the service principal in Entra ID if you created one for this.
 | Branch policy created but never runs a pipeline | build validation points at the wrong pipeline definition (step 11) or the pipeline's YAML `pr:` block doesn't include `main` |
 | PR Validation run fails instantly: `/azure-pipelines-pr.yml (Line: 30, Col: 3): Unexpected value` (the quoted token may be nonsense, e.g. the run number) | the service rejects the whole YAML at load time — here the `pr:` key was `draft:`, but the documented key is **`drafts`** (yaml-schema/pr). A run that dies at YAML load never uses the YAML `name:` format, which is why the failed run was numbered with the bare default (`19`) — a useful tell. Only the *first* PR ever triggers this: until a PR exists, nobody has asked the service to parse the PR pipeline |
 | Container App restarts then reports `ImagePullBackOff` | the image tag was deleted from ACR, or ACR firewall; the identity needs AcrPull |
+| An external reviewer is a correct Entra B2B guest (`externalUserState=Accepted`), has an access level in **Org settings → Users**, and sits in the project's groups — yet the project is simply absent for them, and `https://dev.azure.com/{org}` shows the org with a spinner that never resolves. The org entry is marked **(Member)**, so the identity is right | **`909091` — "guest users are not allowed to access this organization."** Azure DevOps blocks every request from an external guest at the front door: **Org settings → Security → Policies → "External guest access" → On**. Nothing upstream fails — Entra's `allowInvitesFrom` can already be `everyone`, the invite succeeds, the group add succeeds — and the portal never shows the code; you only see it by hovering the browser's error strip. Confirm with a call that returns a real code instead of a spinner, as that user: `dev.azure.com/{org}/{project}/_apis/project/<project-id>?api-version=7.1` (403 before the flip, JSON after). Two dead ends worth skipping: the retired "Limit user visibility and collaboration to specific projects" preview is no longer in that page, and changing the access level (Basic ↔ Stakeholder) changes nothing while this policy is off. Note the invite flow's own group default is **Contributors**, so once access works, remove them from it and leave **Readers** |
 | Pipeline works, but the running app is stale | check the tag in **Container Apps → Settings → Container** matches the tag in the ACR repository and the deploy stage's log line "Deploying" |
 
 ---
@@ -968,7 +977,9 @@ records what was watched at each step.
 | Code coverage reporting | partial | Karma writes Cobertura into `coverage/` and `PublishCodeCoverageResults@2` runs green, but on the live runs the publisher imported nothing — Angular 6-era Cobertura XML is not a shape the v2 reader parses. Step 13 shows the `failIfCoverageEmpty: true` knob to make an empty report loud |
 | E2E test preparation or execution | not done | deliberate: the app's Protractor suite (`e2e/`, `npm run e2e`) needs a browser plus the deprecated `ts-node` loader on Angular 6. Step 13 lists it as the natural next job; nothing in this package pretends to run it |
 
-Extras that were not on the brief but are part of the package:
+### Extras beyond the brief
+
+Things that were not on the brief but are part of the package:
 
 | Extra | Where |
 |---|---|
@@ -976,3 +987,4 @@ Extras that were not on the brief but are part of the package:
 | Secrets kept out of the image | build-time config only; runtime settings arrive as Container App environment variables, and `nginx.conf` denies `/.env` (step 12 proves the 404) |
 | Deploy-readiness that cannot pass on a stale revision | `ci/scripts/deploy-containerapp.sh` snapshots the revision names before updating and judges only the revision it created |
 | Failure playbook | the Troubleshooting table above, every row from the live bring-up |
+| Read-only reviewer access to the live project | an external reviewer was given view-only access to the runs and logs described in this readme, and uses it. Because the organisation is bound to a personal `*.onmicrosoft.com` directory, the Azure DevOps invite button cannot create an outside identity, so the person is first made a **Microsoft Entra B2B guest** (Entra admin center → External identities → New guest user), the organisation's **External guest access** policy is turned on (Org settings → Security → Policies — without it every request from the guest fails with `909091`, see Troubleshooting), and they are then invited at **Basic** access and added to the project's built-in **Readers** group (Project settings → Permissions → Readers → Members). Readers can open runs, logs and artifacts but cannot queue or cancel runs, edit pipeline definitions or variables, vote on pull requests, or approve the production gate; the invite flow's group default is **Contributors**, which is full write access on the project, so remove it |
