@@ -801,17 +801,21 @@ Nearly everything is in **one** file: `ci/variables/common.yml`.
 | `continueOnAuditError` | `'true'` | `false` fails the build on `npm audit` findings |
 | `vmImage` | `ubuntu-22.04` | hosted agent — no self-hosted agent needed |
 
-Code coverage is already published: `PublishCodeCoverageResults@2` reads
+Code coverage is wired up: `PublishCodeCoverageResults@2` reads
 `$(Build.ArtifactStagingDirectory)/coverage/cobertura.xml` (the template locates
 the Cobertura file that Karma writes into `coverage/` and copies it there), and
-JUnit XML results are published by `PublishTestResults@2`. Set
-`failIfCoverageEmpty: true` on that task if you want an empty coverage report to
-fail the build.
+JUnit XML results are published by `PublishTestResults@2`. One honest caveat from
+the live runs: the publisher step goes green but imports nothing — Angular 6-era
+Cobertura XML is not a shape that task's reader parses, so treat the coverage tab
+as best-effort (converting the XML, or publishing the `coverage/` folder as an
+artifact instead, is the fix if a reviewer wants real numbers). Setting
+`failIfCoverageEmpty: true` on that task turns the empty report into a build
+failure — which, given the caveat, means it fails today.
 
 | Want to | Change |
 |---|---|
 | Deploy web/ZIP instead of a container | replace `Container_Image`/`Deploy_*` with an App Service Deploy task (the app is a static SPA, so it works) — the Docker approach was chosen because container apps are the current Azure recommendation and the pipeline is portable |
-| Add the existing Protractor E2E tests as a second job with a self-hosted agent (needs a browser) | `azure-pipelines-pr.yml` already has a commented placeholder stage |
+| Add the existing Protractor E2E tests (`e2e/`, `npm run e2e`) as a second job on a self-hosted agent with a browser | add a stage to `azure-pipelines-pr.yml`; the package deliberately does not run them (Angular 6 Protractor needs the deprecated `ts-node` loader) |
 | Run nightly | add a `schedules:` cron trigger to `azure-pipelines.yml` |
 | Gate deploys on a health check before shifting traffic | Container Apps canary revision + `az containerapp revision set-active` in `ci/scripts/deploy-containerapp.sh` |
 | Use a private Build pool | change `vmImage` to your pool name in the templates (self-hosted Linux agents must have Docker and Chrome) |
@@ -919,32 +923,56 @@ Honesty about what was and wasn't checked, so you know where to be careful:
 
 ## Requirements traceability
 
-| Requirement from the brief | Where it is satisfied |
-|---|---|
-| New Azure DevOps project | step 5.1 |
-| Angular application in an Azure DevOps git repo | step 5.2–5.3 |
-| Branching strategy and commit practices | `docs/branching-and-commits.md` + step 11 enforcement |
-| Trigger pipeline on code change | `azure-pipelines.yml` `trigger:` on `main`/`master`, batched |
-| Restore dependency packages | `Build_Test` → `ci/templates/job-node-build.yml` (`npm ci` + `Cache@2`) |
-| Build the Angular application | same template, `ng build --prod` |
-| Run unit tests | same template, Karma + Chrome headless, coverage in Cobertura |
-| Publish artifacts | same template → two pipeline artifacts: `drop` (the built SPA, `index.html` at the artifact root) and `build-info` (the `build-info.txt` used by the verify step) |
-| Build a Docker image | `Container_Image` → `docker/Dockerfile` (multi-stage) |
-| Push to a container registry | same stage → ACR, via `ci/scripts/build-and-push-image.sh` |
-| Deploy to a target environment | `Deploy_Dev` / `Deploy_Prod` → `ci/scripts/deploy-containerapp.sh` |
-| Deploy using versioned images | `<major>.<minor>.<RunId>` immutable tags; `latest` only from `main`; prod reuses the tested tag |
-| Verify application is running after deployment | `Verify_Dev` / `Verify_Prod` → `ci/scripts/verify-deployment.sh` (azure state + `/healthz` + `<my-root>` marker + version match) |
+Every bullet in the brief, where the package satisfies it, and — where it was
+observed — what the live run showed. Stage names are the ones in
+`azure-pipelines.yml`; job-step names are in quotes.
 
-Optional extras included:
+### Mandatory - source control
 
-| Optional item | Where |
+| Brief | Where it is satisfied | Observed live |
+|---|---|---|
+| Create a new Azure DevOps project | step 5.1 (`az devops project create`) | project created in the demo org |
+| Import the Angular app into an Azure DevOps Git repo | steps 5.2–5.3 (`az repos import create`, then `master` → `main`) | imported from `johnpapa/angular-tour-of-heroes` with full history |
+| Configure branching and commit practices | `docs/branching-and-commits.md` (the convention) + step 11 (the enforcement) | five branch policies on `main`, proven on a throwaway PR: merge blocked by reviewer-count / work-item / merge-strategy evaluations, unblocked as each was satisfied |
+
+### Mandatory - CI/CD pipeline
+
+| Brief | Where it is satisfied |
 |---|---|
-| Code coverage | `Build_Test` writes `coverage/` (Cobertura) and `PublishCodeCoverageResults@2` publishes it to the build summary (step 13 explains how to make an empty report fail the build) |
-| Image/registry details + tagging | step 13, "Versioning strategy" |
-| IaC to create the environment | `infra/main.bicep` + `params.dev.json` + `scripts/deploy-infra.sh` (step 6) |
-| Branch policies | `scripts/create-branch-policies.sh` (step 11) |
-| Pull request validation | `azure-pipelines-pr.yml` (step 8.3) |
-| TSLint as a pipeline step | `Build_Test` (advisory by default, `continueOnLintError`) |
-| `npm audit` with a report artifact | `Build_Test` (`npm audit --json` → `npm-audit/`) |
-| Production gates | `prod` environment + approvals (step 10) |
-| E2E prep | commented Protractor stage in `azure-pipelines-pr.yml` |
+| Triggers automatically on code changes | `trigger: batch` on `main`/`master` at the top of `azure-pipelines.yml` (push runs observed, including a `batchedCI` pair) |
+| Restores project dependencies | `Build_Test` → `ci/templates/job-node-build.yml`: "Use pinned Node.js", "Cache npm downloads (keyed on package-lock.json)", "Restore npm dependencies" (`npm ci`) |
+| Builds the Angular application | same job: "Build the application (`ng build --prod`)" |
+| Runs unit tests | same job: "Run unit tests in headless Chrome (with code coverage)" (Karma + the `ChromeHeadlessCI` launcher from `ci/scripts/prepare-karma-ci.js`), then `PublishTestResults@2` |
+| Publishes build artifacts | same job: "Publish application artifact (`drop`)" — the built SPA with `index.html` at the artifact root — and "Publish build info artifact (`build-info`)", the `build-info.txt` the verify stage reads |
+| Builds a Docker image | `Container_Image` → `docker/Dockerfile` (multi-stage: `node:10.24.1` build stage → `nginxinc/nginx-unprivileged` runtime, with a `RUN nginx -t` config guard) |
+| Pushes the image to a container registry | same stage: "Build and push image to ACR" runs `ci/scripts/build-and-push-image.sh` under `AzureCLI@2` (`az acr login` + push); the identity gets `AcrPush` from the Bicep in step 6 |
+| Deploys to a target environment | `Deploy_Dev` / `Deploy_Prod` → `ci/templates/job-deploy.yml` → `ci/scripts/deploy-containerapp.sh` (`az containerapp update --image …` against the two Container Apps from step 6) |
+| Uses versioned container images | "Compute image version (major.minor.buildId)" in `Build_Test` produces `1.0.<buildId>-<shortsha>` once, and stage output variables hand that same tag to the image, deploy and verify stages; `latest` is only published by the main pipeline, and ACR tags are immutable, so redeploying an old tag is the rollback |
+| Verifies the app runs after deployment | `Verify_Dev` / `Verify_Prod` → `ci/scripts/verify-deployment.sh`: the Container App revision is healthy and running, `/healthz` answers 200, the served HTML contains the app marker, and `/build-info.txt` reports exactly the version and commit that run built |
+
+All ten ran green end to end on a real organisation and subscription — run
+`1.0.21-2a35609b5e52` is the reference run. The Verified table in
+[What I could not verify in this environment](#what-i-could-not-verify-in-this-environment)
+records what was watched at each step.
+
+### Optional enhancements
+
+| Enhancement from the brief | Status | Where |
+|---|---|---|
+| Artifact versioning strategy | yes | one version computed per run (`major.minor.buildId-<shortsha>`), used as the image tag, recorded in `build-info.txt`, and cut as a git tag `1.0.<buildId>`; prod always reuses the digest dev tested |
+| Pull Request validation | yes | `azure-pipelines-pr.yml` as a second definition (step 8.3): build, lint, tests, and a Docker build with no push; wired to PRs by the build-validation policy (step 11) and observed auto-queuing on a PR |
+| Linting and static code analysis | yes | "Lint (tslint via `ng lint`)" in `Build_Test` (advisory unless `continueOnLintError=false`) |
+| Dependency vulnerability scanning | yes | "Dependency vulnerability scan (`npm audit`)" in `Build_Test`, summarised by `ci/scripts/report-audit.js` (report in the step log; advisory unless `continueOnAuditError=false`) |
+| Infrastructure as Code | yes | `infra/main.bicep` + `infra/params.dev.json` + `scripts/deploy-infra.sh` (steps 6–7): ACR, Container Apps environment, both apps, their managed identities and the registry pull/role assignments |
+| Multi-environment deployments | yes | `dev` and `prod` Container Apps created from one template, same image promoted dev → prod |
+| Code coverage reporting | partial | Karma writes Cobertura into `coverage/` and `PublishCodeCoverageResults@2` runs green, but on the live runs the publisher imported nothing — Angular 6-era Cobertura XML is not a shape the v2 reader parses. Step 13 shows the `failIfCoverageEmpty: true` knob to make an empty report loud |
+| E2E test preparation or execution | not done | deliberate: the app's Protractor suite (`e2e/`, `npm run e2e`) needs a browser plus the deprecated `ts-node` loader on Angular 6. Step 13 lists it as the natural next job; nothing in this package pretends to run it |
+
+Extras that were not on the brief but are part of the package:
+
+| Extra | Where |
+|---|---|
+| Human approval before production | `prod` environment + approvals (step 10) — verified live: a run paused twice, once before `Deploy_Prod` and once before `Verify_Prod` |
+| Secrets kept out of the image | build-time config only; runtime settings arrive as Container App environment variables, and `nginx.conf` denies `/.env` (step 12 proves the 404) |
+| Deploy-readiness that cannot pass on a stale revision | `ci/scripts/deploy-containerapp.sh` snapshots the revision names before updating and judges only the revision it created |
+| Failure playbook | the Troubleshooting table above, every row from the live bring-up |
